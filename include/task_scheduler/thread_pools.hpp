@@ -1,9 +1,12 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <condition_variable>
 #include <deque>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -85,16 +88,39 @@ class BlockingThreadPoolScheduler final : public Scheduler {
                   const std::vector<TaskId>& deps) override;
     void waitForAll() override;
 
+    // Hint the expected batch count for the upcoming wave.
+    // When no bitmask batches are active and expected_batches exceeds the
+    // bitmask hint threshold (2560), switches directly to vector tracking.
+    void reserveBatches(std::size_t expected_batches);
+
     // Wait for completion, then release retained state and invalidate all old IDs.
     // Unreported task errors are thrown before any history is released.
     void releaseHistory();
 
    private:
+    static constexpr std::size_t kBitmaskHintThreshold = 2560;
+    static constexpr std::size_t kBitmaskBatchLimit = 4096;
+    static constexpr std::size_t kBitmaskChunkSize = 64;
+    static constexpr std::size_t kBitmaskWords = kBitmaskBatchLimit / kBitmaskChunkSize;
+
     struct WorkItem {
         Task* work;
         int task_idx;
         int num_total_tasks;
         TaskId task_id;
+    };
+    struct BitmaskBatchState {
+        Task* work = nullptr;
+        int num_total_tasks = 0;
+        int remaining = 0;
+        int unresolved_dependencies = 0;
+        bool complete = false;
+        int next_completed = -1;
+        std::exception_ptr error;
+    };
+    struct BitmaskChunk {
+        BitmaskBatchState states[kBitmaskChunkSize];
+        std::uint64_t succ[kBitmaskChunkSize * kBitmaskWords] = {};
     };
     struct BatchState {
         Task* work;
@@ -110,10 +136,20 @@ class BlockingThreadPoolScheduler final : public Scheduler {
             : work(task), num_total_tasks(count), remaining(count) {}
     };
 
-    // Batch state, dependencies and work queues require task_mutex to be held.
-    BatchState& batchState(TaskId task_id);
-    void enqueueBatch(TaskId task_id);
-    void completeBatch(TaskId task_id);
+    // Dependency and queue updates require task_mutex to be held.
+    BitmaskBatchState& bitmaskState(std::size_t slot) noexcept {
+        return bitmask_chunks[slot >> 6]->states[slot & 63];
+    }
+    std::uint64_t* bitmaskSuccRow(std::size_t slot) noexcept {
+        return &bitmask_chunks[slot >> 6]->succ[(slot & 63) * kBitmaskWords];
+    }
+    BatchState& batchState(TaskId task_id) noexcept {
+        return task_states[task_id - batch_base_task_id];
+    }
+    void enqueueBatch(Task* work, int num_total_tasks, TaskId task_id);
+    void completeBatchBitmask(std::size_t slot);
+    void completeBatchVector(TaskId task_id);
+    void migrateBitmaskToVector(std::size_t expected_batches);
     void notifyWorkers(std::size_t count);
     void workerLoop();
     void stopWorkers();
@@ -122,8 +158,17 @@ class BlockingThreadPoolScheduler final : public Scheduler {
     const int num_threads;
     TaskId curTask = 0;
     TaskId first_valid_task_id = 0;
+    // Valid IDs below the current window belong to successful batches.
+    TaskId batch_base_task_id = 0;
     std::mutex task_mutex;
-    // Contiguous adjacency rows indexed by (TaskId - first_valid_task_id).
+    // Use chunked bitmask successor tracking up to kBitmaskBatchLimit batches
+    // per active window, then migrate active batches into task_states.
+    bool use_bitmask = true;
+    bool has_batch_error = false;
+    std::size_t bitmask_count = 0;
+    std::array<std::unique_ptr<BitmaskChunk>, kBitmaskWords> bitmask_chunks;
+    // Contiguous adjacency rows indexed by (TaskId - batch_base_task_id).
+    // Empty in bitmask mode. Completed rows keep their slots until the window resets.
     std::vector<BatchState> task_states;
     std::deque<WorkItem> task_queue;
     std::condition_variable work_cv;
