@@ -302,23 +302,23 @@ void BlockingThreadPoolScheduler::workerLoop() {
             const auto previous_size = task_queue.size();
             if (use_bitmask) {
                 const std::size_t slot =
-                    static_cast<std::size_t>(task.task_id - bitmask_base_task_id);
+                    static_cast<std::size_t>(task.task_id - batch_base_task_id);
                 auto& batch = bitmaskState(slot);
                 if (error) {
                     if (!batch.error) batch.error = error;
                     if (!task_exception) task_exception = error;
-                    bitmask_has_error = true;
+                    has_batch_error = true;
                     error = nullptr;
                 }
                 if (--batch.remaining == 0) completeBatchBitmask(slot);
             } else {
-                auto& batch = task_states.at(task.task_id);
+                auto& batch = batchState(task.task_id);
                 if (error) {
                     if (!batch.error) batch.error = error;
                     if (!task_exception) task_exception = error;
                     error = nullptr;
                 }
-                if (--batch.remaining == 0) completeBatchMap(task.task_id);
+                if (--batch.remaining == 0) completeBatchVector(task.task_id);
             }
             wake_count = std::min(idle_workers, task_queue.size() - previous_size);
             finished = pending_batch_count == 0;
@@ -372,7 +372,7 @@ void BlockingThreadPoolScheduler::completeBatchBitmask(std::size_t start_slot) {
         batch.complete = true;
         --pending_batch_count;
         if (batch.error) {
-            bitmask_has_error = true;
+            has_batch_error = true;
             if (!task_exception) task_exception = batch.error;
         }
 
@@ -392,7 +392,7 @@ void BlockingThreadPoolScheduler::completeBatchBitmask(std::size_t start_slot) {
                 if (successor.num_total_tasks > 0 && !successor.error) {
                     try {
                         enqueueBatch(successor.work, successor.num_total_tasks,
-                                     bitmask_base_task_id + static_cast<TaskId>(succ_slot));
+                                     batch_base_task_id + static_cast<TaskId>(succ_slot));
                         continue;
                     } catch (...) {
                         successor.error = std::current_exception();
@@ -410,26 +410,29 @@ void BlockingThreadPoolScheduler::completeBatchBitmask(std::size_t start_slot) {
         batch.work = nullptr;
         current = next;
     }
-    if (pending_batch_count == 0 && !bitmask_has_error) {
-        bitmask_base_task_id = curTask;
+    if (pending_batch_count == 0 && !has_batch_error) {
+        batch_base_task_id = curTask;
         bitmask_count = 0;
     }
 }
 
-void BlockingThreadPoolScheduler::completeBatchMap(TaskId task_id) {
+void BlockingThreadPoolScheduler::completeBatchVector(TaskId task_id) {
     // Link newly completed batches through their own state to avoid recursion
     // and allocations when propagating long chains of empty or failed batches.
     TaskId current = task_id;
     TaskId tail = task_id;
-    task_states.at(current).next_completed = -1;
+    batchState(current).next_completed = -1;
     while (current != -1) {
-        auto& batch = task_states.at(current);
+        auto& batch = batchState(current);
         batch.complete = true;
         --pending_batch_count;
-        if (batch.error && !task_exception) task_exception = batch.error;
+        if (batch.error) {
+            has_batch_error = true;
+            if (!task_exception) task_exception = batch.error;
+        }
 
         for (TaskId successor_id : batch.successors) {
-            auto& successor = task_states.at(successor_id);
+            auto& successor = batchState(successor_id);
             if (batch.error && !successor.error) successor.error = batch.error;
             if (--successor.unresolved_dependencies != 0) continue;
 
@@ -443,89 +446,70 @@ void BlockingThreadPoolScheduler::completeBatchMap(TaskId task_id) {
             }
             successor.remaining = 0;
             successor.next_completed = -1;
-            task_states.at(tail).next_completed = successor_id;
+            batchState(tail).next_completed = successor_id;
             tail = successor_id;
         }
-        const TaskId completed_id = current;
         current = batch.next_completed;
         batch.next_completed = -1;
         batch.work = nullptr;
         std::vector<TaskId>().swap(batch.successors);
-        if (!batch.error) task_states.erase(completed_id);
     }
     // Automatically return to bitmask mode once all batches complete without error.
-    if (pending_batch_count == 0 && task_states.empty()) {
-        bitmask_base_task_id = curTask;
-        bitmask_count = 0;
-        bitmask_has_error = false;
+    if (pending_batch_count == 0 && !has_batch_error) {
+        task_states.clear();
+        batch_base_task_id = curTask;
         use_bitmask = true;
     }
 }
 
-void BlockingThreadPoolScheduler::migrateBitmaskToMap() {
+void BlockingThreadPoolScheduler::migrateBitmaskToVector(std::size_t expected_batches) {
     const std::size_t count = bitmask_count;
     const std::size_t active_words = (count + 63) >> 6;
-    std::unordered_map<TaskId, BatchState> migrated;
-    for (std::size_t slot = 0; slot < count; ++slot) {
-        const auto& src = bitmaskState(slot);
-        if (src.complete && !src.error) continue;
+    if (expected_batches > task_states.max_size() - count) {
+        throw std::length_error("too many batch states");
+    }
+    // Build the vector in the inactive storage before switching worker lookups.
+    task_states.reserve(count + expected_batches);
+    try {
+        for (std::size_t slot = 0; slot < count; ++slot) {
+            const auto& src = bitmaskState(slot);
+            task_states.emplace_back(src.work, src.num_total_tasks);
+            auto& dst = task_states.back();
+            dst.remaining = src.remaining;
+            dst.unresolved_dependencies =
+                static_cast<std::size_t>(src.unresolved_dependencies);
+            dst.complete = src.complete;
+            dst.error = src.error;
 
-        const TaskId id = bitmask_base_task_id + static_cast<TaskId>(slot);
-        auto inserted = migrated.emplace(id, BatchState(src.work, src.num_total_tasks));
-        auto& dst = inserted.first->second;
-        dst.remaining = src.remaining;
-        dst.unresolved_dependencies =
-            static_cast<std::size_t>(src.unresolved_dependencies);
-        dst.complete = src.complete;
-        dst.error = src.error;
-
-        if (!src.complete) {
+            if (src.complete) continue;
             const std::uint64_t* row = bitmaskSuccRow(slot);
             for (std::size_t w = slot >> 6; w < active_words; ++w) {
                 std::uint64_t bits = row[w];
-                if (bits == 0) continue;
                 const std::size_t base = w << 6;
                 while (bits != 0) {
                     const std::size_t succ_slot = base + ctz64(bits);
                     bits &= (bits - 1);
                     dst.successors.push_back(
-                        bitmask_base_task_id + static_cast<TaskId>(succ_slot));
+                        batch_base_task_id + static_cast<TaskId>(succ_slot));
                 }
             }
         }
+    } catch (...) {
+        task_states.clear();
+        throw;
     }
-    task_states.swap(migrated);
     use_bitmask = false;
     bitmask_count = 0;
-    bitmask_has_error = false;
     for (auto& chunk : bitmask_chunks) chunk.reset();
 }
 
 void BlockingThreadPoolScheduler::reserveBatches(std::size_t expected_batches) {
     if (expected_batches == 0) return;
-    std::array<std::unique_ptr<BitmaskChunk>, kBitmaskWords> released_chunks;
     std::lock_guard<std::mutex> lock(task_mutex);
     if (use_bitmask) {
-        if (bitmask_count == 0) {
-            if (expected_batches > kBitmaskHintThreshold) {
-                task_states.reserve(expected_batches);
-                released_chunks.swap(bitmask_chunks);
-                use_bitmask = false;
-                bitmask_has_error = false;
-                return;
-            }
-            const std::size_t needed_chunks =
-                (expected_batches + kBitmaskChunkSize - 1) / kBitmaskChunkSize;
-            for (std::size_t c = 0; c < needed_chunks; ++c) {
-                if (!bitmask_chunks[c]) {
-                    bitmask_chunks[c].reset(new BitmaskChunk());
-                }
-            }
-            return;
-        }
-        if (expected_batches > kBitmaskBatchLimit - bitmask_count) {
-            migrateBitmaskToMap();
-            task_states.reserve(task_states.size() + expected_batches);
+        const std::size_t limit = bitmask_count == 0 ? kBitmaskHintThreshold : kBitmaskBatchLimit;
+        if (expected_batches > limit - bitmask_count) {
+            migrateBitmaskToVector(expected_batches);
             return;
         }
         const std::size_t needed_chunks =
@@ -536,6 +520,9 @@ void BlockingThreadPoolScheduler::reserveBatches(std::size_t expected_batches) {
             }
         }
         return;
+    }
+    if (expected_batches > task_states.max_size() - task_states.size()) {
+        throw std::length_error("too many batch states");
     }
     task_states.reserve(task_states.size() + expected_batches);
 }
@@ -562,7 +549,7 @@ TaskId BlockingThreadPoolScheduler::submit(
     const auto previous_size = task_queue.size();
 
     if (use_bitmask) {
-        const std::size_t slot = static_cast<std::size_t>(task_id - bitmask_base_task_id);
+        const std::size_t slot = static_cast<std::size_t>(task_id - batch_base_task_id);
         if (slot < kBitmaskBatchLimit) {
             const std::size_t w_idx = slot >> 6;
             if (!bitmask_chunks[w_idx]) {
@@ -579,9 +566,9 @@ TaskId BlockingThreadPoolScheduler::submit(
 
             const std::uint64_t bit = std::uint64_t(1) << (slot & 63);
             for (TaskId dep : deps) {
-                if (dep < bitmask_base_task_id) continue;
+                if (dep < batch_base_task_id) continue;
                 const std::size_t dep_slot =
-                    static_cast<std::size_t>(dep - bitmask_base_task_id);
+                    static_cast<std::size_t>(dep - batch_base_task_id);
                 const auto& predecessor = bitmaskState(dep_slot);
                 if (predecessor.complete) {
                     if (!batch.error) batch.error = predecessor.error;
@@ -614,20 +601,20 @@ TaskId BlockingThreadPoolScheduler::submit(
             if (finished) finished_task_cv.notify_all();
             return task_id;
         }
-        migrateBitmaskToMap();
+        migrateBitmaskToVector(1);
     }
 
-    const auto inserted = task_states.emplace(task_id, BatchState(work, num_total_tasks));
-    auto& batch = inserted.first->second;
+    task_states.emplace_back(work, num_total_tasks);
+    auto& batch = task_states.back();
     std::size_t processed_dependencies = 0;
     try {
         for (TaskId dep : deps) {
-            const auto predecessor = task_states.find(dep);
-            if (predecessor != task_states.end()) {
-                if (predecessor->second.complete) {
-                    if (!batch.error) batch.error = predecessor->second.error;
+            if (dep >= batch_base_task_id) {
+                auto& predecessor = batchState(dep);
+                if (predecessor.complete) {
+                    if (!batch.error) batch.error = predecessor.error;
                 } else {
-                    predecessor->second.successors.push_back(task_id);
+                    predecessor.successors.push_back(task_id);
                     ++batch.unresolved_dependencies;
                 }
             }
@@ -638,19 +625,20 @@ TaskId BlockingThreadPoolScheduler::submit(
         }
     } catch (...) {
         for (std::size_t i = 0; i < processed_dependencies; ++i) {
-            const auto predecessor = task_states.find(deps[i]);
-            if (predecessor != task_states.end() && !predecessor->second.complete) {
-                predecessor->second.successors.pop_back();
+            const TaskId dep = deps[i];
+            if (dep >= batch_base_task_id) {
+                auto& predecessor = batchState(dep);
+                if (!predecessor.complete) predecessor.successors.pop_back();
             }
         }
-        task_states.erase(task_id);
+        task_states.pop_back();
         throw;
     }
 
     ++curTask;
     ++pending_batch_count;
     if (batch.unresolved_dependencies == 0 && (num_total_tasks == 0 || batch.error)) {
-        completeBatchMap(task_id);
+        completeBatchVector(task_id);
     }
     const auto wake_count = std::min(idle_workers, task_queue.size() - previous_size);
     const bool finished = pending_batch_count == 0;
@@ -678,16 +666,16 @@ void BlockingThreadPoolScheduler::waitUntilIdle() {
 
 void BlockingThreadPoolScheduler::releaseHistory() {
     waitForAll();
-    std::unordered_map<TaskId, BatchState> released_states;
+    std::vector<BatchState> released_states;
     std::array<std::unique_ptr<BitmaskChunk>, kBitmaskWords> released_chunks;
     {
         std::lock_guard<std::mutex> lock(task_mutex);
         released_states.swap(task_states);
         released_chunks.swap(bitmask_chunks);
         bitmask_count = 0;
-        bitmask_has_error = false;
+        has_batch_error = false;
         first_valid_task_id = curTask;
-        bitmask_base_task_id = curTask;
+        batch_base_task_id = curTask;
         use_bitmask = true;
     }
 }

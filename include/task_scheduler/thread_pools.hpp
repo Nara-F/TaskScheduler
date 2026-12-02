@@ -9,7 +9,6 @@
 #include <memory>
 #include <mutex>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 #include "task_scheduler/scheduler.hpp"
@@ -91,7 +90,7 @@ class BlockingThreadPoolScheduler final : public Scheduler {
 
     // Hint the expected batch count for the upcoming wave.
     // When no bitmask batches are active and expected_batches exceeds the
-    // bitmask hint threshold (2560), switches directly to map tracking.
+    // bitmask hint threshold (2560), switches directly to vector tracking.
     void reserveBatches(std::size_t expected_batches);
 
     // Wait for completion, then release retained state and invalidate all old IDs.
@@ -144,10 +143,13 @@ class BlockingThreadPoolScheduler final : public Scheduler {
     std::uint64_t* bitmaskSuccRow(std::size_t slot) noexcept {
         return &bitmask_chunks[slot >> 6]->succ[(slot & 63) * kBitmaskWords];
     }
+    BatchState& batchState(TaskId task_id) noexcept {
+        return task_states[task_id - batch_base_task_id];
+    }
     void enqueueBatch(Task* work, int num_total_tasks, TaskId task_id);
     void completeBatchBitmask(std::size_t slot);
-    void completeBatchMap(TaskId task_id);
-    void migrateBitmaskToMap();
+    void completeBatchVector(TaskId task_id);
+    void migrateBitmaskToVector(std::size_t expected_batches);
     void notifyWorkers(std::size_t count);
     void workerLoop();
     void stopWorkers();
@@ -156,16 +158,18 @@ class BlockingThreadPoolScheduler final : public Scheduler {
     const int num_threads;
     TaskId curTask = 0;
     TaskId first_valid_task_id = 0;
-    TaskId bitmask_base_task_id = 0;
+    // Valid IDs below the current window belong to successful batches.
+    TaskId batch_base_task_id = 0;
     std::mutex task_mutex;
     // Use chunked bitmask successor tracking up to kBitmaskBatchLimit batches
     // per active window, then migrate active batches into task_states.
     bool use_bitmask = true;
-    bool bitmask_has_error = false;
+    bool has_batch_error = false;
     std::size_t bitmask_count = 0;
     std::array<std::unique_ptr<BitmaskChunk>, kBitmaskWords> bitmask_chunks;
-    // Missing valid IDs denote successful batches whose state has been reclaimed.
-    std::unordered_map<TaskId, BatchState> task_states;
+    // Contiguous adjacency rows indexed by (TaskId - batch_base_task_id).
+    // Empty in bitmask mode. Completed rows keep their slots until the window resets.
+    std::vector<BatchState> task_states;
     std::deque<WorkItem> task_queue;
     std::condition_variable work_cv;
     std::size_t idle_workers = 0;
