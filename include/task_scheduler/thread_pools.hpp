@@ -6,7 +6,6 @@
 #include <exception>
 #include <mutex>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 #include "task_scheduler/scheduler.hpp"
@@ -111,7 +110,8 @@ class BlockingThreadPoolScheduler final : public Scheduler {
             : work(task), num_total_tasks(count), remaining(count) {}
     };
 
-    // Dependency and queue updates require task_mutex to be held.
+    // Batch state, dependencies and work queues require task_mutex to be held.
+    BatchState& batchState(TaskId task_id);
     void enqueueBatch(TaskId task_id);
     void completeBatch(TaskId task_id);
     void notifyWorkers(std::size_t count);
@@ -123,8 +123,8 @@ class BlockingThreadPoolScheduler final : public Scheduler {
     TaskId curTask = 0;
     TaskId first_valid_task_id = 0;
     std::mutex task_mutex;
-    // Missing valid IDs denote successful batches whose state has been reclaimed.
-    std::unordered_map<TaskId, BatchState> task_states;
+    // Contiguous adjacency rows indexed by (TaskId - first_valid_task_id).
+    std::vector<BatchState> task_states;
     std::deque<WorkItem> task_queue;
     std::condition_variable work_cv;
     std::size_t idle_workers = 0;
