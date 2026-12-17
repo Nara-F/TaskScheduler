@@ -1,0 +1,5 @@
+name,samples,allocation_pct,sync_pct,memset_pct,complete_bits_pct,migrate_pct,callback_pct,ipc,L1_misses_per_kinst
+B_1024_prop_71,2191,27.38,12.96,0.0,0.0,0.0,0.0,,
+B_8192_fanout_0,3423,23.93,43.7,0.0,0.0,0.0,0.32,,
+D_1024_prop_71,2627,6.2,19.83,2.13,40.58,0.0,0.27,,
+D_8192_fanout_0,3374,21.67,40.25,2.49,0.0,6.22,0.41,,

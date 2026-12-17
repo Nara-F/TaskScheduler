@@ -127,7 +127,7 @@ void print_help() {
       << "  --tasks, --t <n>            Subtasks per batch [default: 1]\n"
       << "  --warmuprounds, --wr <n>    Warmup rounds [default: 3]\n"
       << "  --rounds, --r <n>           Formal rounds [default: 20]\n"
-      << "  --verified, --v             Run verification mode\n"
+      << "  --verify, --v               Run verification mode\n"
       << "  --help                      Show this help message and exit\n";
 }
 
@@ -144,7 +144,7 @@ Arg parse_argv(const std::vector<std::string> &vargv_) {
     if (k == "--help") {
       arg.help = true;
       return arg;
-    } else if (k == "--path" || k == "--p") {
+    } else if (k == "--graph" || k == "--path" || k == "--p") {
       auto v = f(i);
       arg.path = v;
     } else if (k == "--mode" || k == "--m") {
@@ -157,7 +157,7 @@ Arg parse_argv(const std::vector<std::string> &vargv_) {
       } else {
         arg.mode = submitMode::controlled;
       }
-    } else if (k == "--worker" || k == "--w") {
+    } else if (k == "--workers" || k == "--worker" || k == "--w") {
       auto v = f(i);
       arg.worker_count = std::stoi(v);
     } else if (k == "--hint" || k == "--h") {
@@ -168,7 +168,7 @@ Arg parse_argv(const std::vector<std::string> &vargv_) {
     } else if (k == "--tasks" || k == "--t") {
       auto v = f(i);
       arg.tasks_per_batch = std::stoi(v);
-    } else if (k == "--warmuprounds" || k == "--wr") {
+    } else if (k == "--warmup" || k == "--warmuprounds" || k == "--wr") {
       auto v = f(i);
       arg.warm_up_rounds = std::stoi(v);
     } else if (k == "--rounds" || k == "--r") {
@@ -177,7 +177,7 @@ Arg parse_argv(const std::vector<std::string> &vargv_) {
       if (arg.formal_rounds <= 0) {
         throw std::logic_error("Rounds must be more than 0");
       }
-    } else if (k == "--verified" || k == "--v") {
+    } else if (k == "--verify" || k == "--verified" || k == "--v") {
       arg.is_verify = true;
     } else {
       print_help();
@@ -275,10 +275,12 @@ RoundTiming executeOneRound(testTask &task, startgate *gate,
   return time;
 }
 
+#include "verify.hpp"
+
 void execute(Arg &arg) {
   if (arg.is_verify) {
-    // TODO : run default verify branches
-    std::cerr << "\033[31;1;4mTHIS IS A TODO THAT I DONT WANT TODO!\033[0m\n";
+    verification::run(arg.worker_count);
+    std::cout << "Verification passed\n";
     return;
   }
   json js;

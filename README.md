@@ -1,5 +1,7 @@
 # TaskScheduler
 
+[DAG 调度性能报告](lab/results/report.md) · [实验概览](lab/README.md) · [复现与校验](lab/reproduce.md)
+
 TaskScheduler 是一个基于 C++11 的批量任务调度库，提供串行执行、按调用创建线程、忙等待线程池和阻塞线程池四种实现，可用于学习任务调度机制、比较不同工作负载下的调度开销，以及执行具有批次依赖（DAG）的并行任务。
 
 项目使用 CMake 构建，核心库仅依赖 C++ 标准库和系统线程库；测试入口使用 Python 标准库，无需安装第三方 Python 包。
