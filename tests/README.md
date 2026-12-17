@@ -1,11 +1,23 @@
-# 统一测试入口
+# 正确性验证与工作负载重放
+
+[返回首页](../README.md) · [测试执行器](test_runner.cpp) · [性能实验](../lab/README.md)
+
+给定同一张 DAG，线程交错可以变化，但子任务执行次数、依赖顺序和计算结果必须一致。测试分三层。
+
+| 要验证的行为 | 检查方式 | 入口 |
+| --- | --- | --- |
+| 图与提交顺序合法 | 拒绝环、越界边与违反依赖的提交顺序，保存边、工作量和顺序 | [Python 配置生成与重放](run_tests.py) |
+| 并发执行正确 | 在回调入口读前驱完成计数，逐项统计调用次数，排空后与串行参考结果比较 | [C++ 自定义负载](test_runner.cpp) |
+| 空批次和异常传播 | 穿过 70 个空批次检查依赖，验证旧 ID 失效、失败分支跳过及独立分支继续执行 | [实验驱动的 `--verify`](../lab/tool/verify.hpp) |
+
+## 构建与运行
 
 在项目根目录运行。需要 C++11 编译器、CMake 及 Python 3.8+，不需要第三方 Python 包。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-ctest --test-dir build --output-on-failure
+(cd build && ctest --output-on-failure)
 ```
 
 统一入口为 `python3 tests/run_tests.py`；它负责选择用例、生成/校验 DAG、重放配置和设置进程超时，
@@ -13,9 +25,16 @@ ctest --test-dir build --output-on-failure
 自定义构建目录可通过 `--binary /path/to/task_scheduler_tests` 指定。
 仅构建核心库时可设置 `-DBUILD_TESTING=OFF`。
 
-## 复用现有测试
+要单独验证当前阻塞线程池的空批次、异常与历史 ID 语义，可在 Linux 上直接编译 C++17 实验驱动。调度库本身只要求 C++11。
 
-已迁移 29 个内置用例，包括轻重任务、负载不均衡、数学运算、Mandelbrot、同步/异步以及严格 DAG 依赖检查。
+```sh
+g++ -std=c++17 -pthread -Iinclude lab/tool/bench_driver.cpp src/thread_pools.cpp -o build/verify
+./build/verify --verify --worker 4
+```
+
+## 内置用例
+
+共 29 个内置用例，包括轻重任务、负载不均衡、数学运算、Mandelbrot、同步/异步以及严格 DAG 依赖检查。
 用例注册在 `builtin_cases.cpp` 的 `builtinCases()` 中；添加 C++ 用例后，在这里注册名称、异步标志和函数即可复用统一入口。
 
 ```sh
@@ -142,6 +161,32 @@ python3 tests/run_tests.py custom --config /tmp/workload.json --threads 8 --iter
 
 `--timeout` 对每个“用例 × 调度器”的整个子进程生效，包含参考计算和所有迭代。
 错误、崩溃或超时都会让统一入口以非零状态退出。这些结果是本机性能测量，不设置相对参考二进制的评分阈值。
+
+## 四种执行策略的取舍
+
+以下是[原始基线](../data/baseline_results.txt)中的中位数。环境为 Intel Core i5-14600KF、Ubuntu 24.04 / WSL2、GCC 13.3 Release，线程参数为 4，每组 7 次。单位均为毫秒，前四行是执行耗时，最后一行单独测量空闲 CPU 时间。
+
+| 场景 | sequential | spawn | busy-wait | blocking |
+| --- | ---: | ---: | ---: | ---: |
+| 极轻同步链，64 批 × 64 个任务 | **0.045** | 7.258 | 1.411 | 2.950 |
+| 连续短批次，256 批 × 4 个任务 | 17.681 | 27.670 | **5.653** | 15.721 |
+| 扇出图，64 批 × 1 个任务 | 111.218 | 116.652 | 111.309 | **29.817** |
+| 单批 8 个任务 | 6.851 | 1.973 | **1.813** | 2.028 |
+| 单批完成后空闲 250 ms 的进程 CPU 时间 | 0.025 | 0.024 | 1012.073 | 0.024 |
+
+极轻任务直接串行执行最快。连续短批次中，忙等待减少了唤醒开销，代价是空闲时仍在轮询。按调用创建线程的版本在批次结束后回收所有工作线程，阻塞池则保留 4 个休眠线程。扇出实验使用 `auto`，只有阻塞池允许 63 个后继批次重叠执行，因此这行同时体现了执行模式的差异。
+
+[极轻任务](../data/flamegraph_baseline_s1_blocking.svg) · [空闲轮询](../data/flamegraph_baseline_s2_busywait_idle.svg) · [短批次忙等待](../data/flamegraph_baseline_s3_busywait.svg) · [短批次阻塞](../data/flamegraph_baseline_s3_blocking.svg) · [异步扇出](../data/flamegraph_baseline_s4_blocking_async.svg)
+
+```sh
+python3 tests/run_tests.py custom --scheduler all --threads 4 --iterations 7 \
+    --mode sync --batches 64 --tasks-per-batch 64 --weight 0 --dag chain
+python3 tests/run_tests.py custom --scheduler all --threads 4 --iterations 7 \
+    --mode sync --batches 256 --tasks-per-batch 4 --weight 10000 --dag chain
+python3 tests/run_tests.py custom --scheduler all --threads 4 --iterations 7 \
+    --mode auto --batches 64 --tasks-per-batch 1 --weight 1000000 --dag fan-out
+python3 tests/run_tests.py idle --scheduler all --threads 4 --iterations 7 --idle-ms 250
+```
 
 ## 文件结构
 

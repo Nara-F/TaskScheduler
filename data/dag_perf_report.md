@@ -1,29 +1,30 @@
-# TaskScheduler DAG 依赖图性能实测报告：现行实现 vs `bitmask_succ`
+# 早期 DAG 实验 · 哈希邻接表与连续位图
 
-## 1. 实验环境与对比对象
+[项目首页](../README.md) · [内核数据](kernel_results.csv) · [线程池数据](e2e_results.csv) · [后续分块位图实验](../lab/README.md)
 
-- **硬件平台**：Intel Core i5-14600KF（10 核 20 线程，单核 **L1d 48 KiB**，单核 **L2 2 MiB**，共享 **L3 24 MiB**）
-- **操作系统与编译**：Ubuntu 24.04.4 LTS on WSL2 (`6.6.114.1-microsoft-standard-WSL2`)，`g++ -O2 -g -fno-omit-frame-pointer -std=c++11 -pthread`
-- **性能剖析工具**：Linux `perf 6.8.12`（`perf record -e cpu-clock:u -F 999 -g --call-graph fp`，999 Hz 采样）+ 官方 **FlameGraph**（`stackcollapse-perf.pl` + `flamegraph.pl`）
+同样是 4 个工作线程、4,096 个批次、每批一个零负载子任务，改变依赖关系就能改变两种实现的快慢顺序。
 
-### 对比实现
-1. **现行实现（`kahn_umap` / `BlockingThreadPoolScheduler`）**：对应 [thread_pools.cpp](file:///home/naraf/code/TaskScheduler/src/thread_pools.cpp#L323-L423)，使用 `std::unordered_map<TaskId, BatchState>` + `std::vector<TaskId> successors` + 动态入度计数 `unresolved_dependencies`，批次无错完成后立即 `erase`。
-2. **位掩码方案（`bitmask_succ`）**：连续扁平出边位矩阵 `uint64_t[N * ceil(N/64)]` + 整数入度计数，批次完成时通过 `__builtin_ctzll` 扫描出边位图扣减后继入度。
+| 拓扑 | 边数 | 哈希基线中位耗时 | 位图原型中位耗时 |
+| --- | ---: | ---: | ---: |
+| `sparse4`，随机图 | 16,374 | 54.5290 ms | 19.7438 ms |
+| `chain`，单链 | 4,095 | 2.4502 ms | 3.0964 ms |
 
-### 工作负载与原始数据
-- **规模**：`N ∈ {32, 64, 128, 256, 320, 512, 640, 1024, 1280, 2048, 2560, 4096, 5120, 8192}`
-- **拓扑**：`chain`（链式，入度 1）、`sparse4`（随机 DAG，平均入度 4）、`sparse16`（随机 DAG，平均入度 16）、`dense20`（随机 DAG，边概率 `0.2`，与 `tests/run_tests.py` 默认一致）
-- **原始数据**：[kernel_results.csv](./kernel_results.csv)（纯依赖调度内核）、[e2e_results.csv](./e2e_results.csv)（4 线程端到端线程池，`weight=0, tasks_per_batch=1`）
+这组实验同时改变了批次定位和后继存储方式。为了分清两者的影响，[后续实验](../lab/results/report.md)增加了直接索引配合邻接表的对照组。两个阶段的机器、驱动和位图布局不同，耗时应在各自实验内比较。
 
----
+## 1. 对比对象与测量环境
 
-## 2. 全规模基准测试结果
+- **哈希基线**（`kahn_umap`，端到端 CSV 中的 `e2e_current_ms`）用 `unordered_map` 定位批次，用 `vector<TaskId>` 记录后继。成功完成时删除状态。
+- **位图原型**（`bitmask_succ`）按图规模分配 `N × ceil(N/64)` 个 64 位字。每一行代表一个前驱，置位表示存在后继。完成时扫描该行，枚举置位并递减对应后继的未完成前驱计数。当前库则按 64 行分块，每行固定 4,096 位。
+- **工作负载**覆盖 32 到 8,192 批。除了链式图，还包括平均入度约为 4 或 16 的随机图，以及边概率为 0.2 的稠密图。
+- **测量环境**为 Intel Core i5-14600KF、Ubuntu 24.04.4 LTS / WSL2，编译参数为 `g++ -O2 -g -fno-omit-frame-pointer -std=c++11 -pthread`。使用 Linux perf 6.8.12 和 FlameGraph，采样命令为 `perf record -e cpu-clock:u -F 999 -g --call-graph fp`。
 
-### 2.1 纯 DAG 依赖调度内核中位耗时（ms，加速比 = 现行 / `bitmask_succ`）
+## 2. 内核与端到端结果
+
+### 2.1 纯 DAG 依赖调度内核中位耗时（ms，加速比 = 哈希基线 / `bitmask_succ`）
 
 #### A. 极稀疏链式图 `chain` (`E = N - 1`)
 
-| `N` | 出边位图大小 | 现行 `kahn_umap` (ms) | `bitmask_succ` (ms) | 加速比 |
+| `N` | 出边位图大小 | 哈希基线 `kahn_umap` (ms) | `bitmask_succ` (ms) | 加速比 |
 | ---: | ---: | ---: | ---: | ---: |
 | 64 | 512 B | 0.00224 | **0.00046** | **4.87x** |
 | 256 | 8 KiB | 0.01027 | **0.00150** | **6.85x** |
@@ -32,13 +33,13 @@
 | **1280** | **200 KiB** | 0.05909 | **0.02106** | **2.81x** |
 | **2048** | **512 KiB** | 0.08834 | **0.05146** | **1.72x** |
 | **2560** | **800 KiB** | 0.12020 | **0.07160** | **1.68x** |
-| **4096** | **2.0 MiB (L2 满)** | 0.18072 | **0.17620** | **1.03x（临界点）** |
+| **4096** | **2.0 MiB (L2 满)** | 0.18072 | **0.17620** | **1.03x** |
 | **5120** | **3.1 MiB (出 L2)** | **0.24193** | 0.29942 | **0.81x（反超）** |
 | 8192 | 8.0 MiB | **0.36342** | 0.66622 | **0.55x（退化）** |
 
 #### B. 常见稀疏图 `sparse4` (平均入度 `4`) 与中等稀疏 `sparse16` (平均入度 `16`)
 
-| `N` | `sparse4` 现行 | `sparse4` `bitmask_succ` | 加速比 | `sparse16` 现行 | `sparse16` `bitmask_succ` | 加速比 |
+| `N` | `sparse4` 哈希基线 | `sparse4` `bitmask_succ` | 加速比 | `sparse16` 哈希基线 | `sparse16` `bitmask_succ` | 加速比 |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 64 | 0.00398 | **0.00039** | 10.21x | 0.00816 | **0.00105** | 7.77x |
 | 256 | 0.02315 | **0.00225** | 10.29x | 0.05369 | **0.00506** | 10.61x |
@@ -53,7 +54,7 @@
 
 #### C. 稠密图 `dense20` (`p = 0.2`)
 
-| `N` | 边数 `E` | 现行 `kahn_umap` (ms) | `bitmask_succ` (ms) | 加速比 |
+| `N` | 边数 `E` | 哈希基线 `kahn_umap` (ms) | `bitmask_succ` (ms) | 加速比 |
 | ---: | ---: | ---: | ---: | ---: |
 | 256 | 6,631 | 0.07445 | **0.00752** | 9.90x |
 | 1024 | 105,215 | 0.83449 | **0.17460** | 4.78x |
@@ -65,52 +66,26 @@
 
 ### 2.2 端到端 4 线程线程池对比（`weight=0, tasks_per_batch=1`，中位耗时 ms）
 
-| `N` | `chain` 现行 | `chain` `bitmask_succ` | `sparse4` 现行 | `sparse4` `bitmask_succ` | `sparse16` 现行 | `sparse16` `bitmask_succ` | `dense20` 现行 | `dense20` `bitmask_succ` |
+| `N` | `chain` 哈希基线 | `chain` `bitmask_succ` | `sparse4` 哈希基线 | `sparse4` `bitmask_succ` | `sparse16` 哈希基线 | `sparse16` `bitmask_succ` | `dense20` 哈希基线 | `dense20` `bitmask_succ` |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 256 | **0.2520** | 0.2643 | 2.9071 | **0.1287** | 0.5039 | **0.1518** | **2.5439** | 2.9077 |
 | 1024 | 0.9610 | **0.6721** | 12.4915 | **0.3946** | 5.5655 | **0.6670** | 10.1432 | **5.8292** |
 | **1280** | 0.7769 | **0.7122** | 15.2909 | **4.6595** | 9.6412 | **0.7717** | 15.2584 | **4.7872** |
 | **2048** | 1.1799 | **1.1657** | 23.3334 | **0.8512** | 21.7017 | **1.3709** | 26.3089 | **4.5987** |
 | **2560** | 1.8433 | **1.6527** | 31.4621 | **1.2075** | 28.5937 | **1.7306** | 33.5794 | **7.8673** |
-| **4096** | **2.4502** | 3.0964 *(反超)* | 54.5290 | **19.7438** | 49.6296 | **10.9576** | 55.6374 | **14.8683** |
-| **5120** | **3.4977** | 3.9307 | 64.2754 | **60.7376** *(L2 悬崖)* | 57.3894 | **20.2299** | 67.0616 | **19.6997** |
+| **4096** | **2.4502** | 3.0964 | 54.5290 | **19.7438** | 49.6296 | **10.9576** | 55.6374 | **14.8683** |
+| **5120** | **3.4977** | 3.9307 | 64.2754 | **60.7376** | 57.3894 | **20.2299** | 67.0616 | **19.6997** |
 | 8192 | **3.9671** | 8.2210 *(慢 2.07x)* | 105.1814 | **94.5246** | 97.2541 | **85.0971** | 118.9690 | **42.8875** |
 
 ---
 
-## 3. Linux `perf`（999 Hz）+ 官方 FlameGraph 热点剖析
+## 3. 从火焰图看两种开销
 
-### 3.1 `N = 1280, sparse4`（内核，位图 `200 KiB ⊂ 2 MiB L2`）
+| 场景 | 哈希基线 | 位图原型 | 观察 |
+| --- | --- | --- | --- |
+| 1,280 批，随机图，入度约 4，内核 | [火焰图](flamegraph_kernel_umap_1280_sparse4.svg) | [火焰图](flamegraph_kernel_bitmask_1280_sparse4.svg) | 基线的 `_Hashtable::find` 占 30.19%，另有分配和邻接表扩容。位图原型的 `memset` 占 4.73%。 |
+| 2,560 批，随机图，入度约 4，内核 | [火焰图](flamegraph_kernel_umap_2560_sparse4.svg) | [火焰图](flamegraph_kernel_bitmask_2560_sparse4.svg) | 基线查表占 35.70%，原型清零占 5.92%。 |
+| 5,120 批，链式图，内核 | [火焰图](flamegraph_kernel_umap_5120_chain.svg) | [火焰图](flamegraph_kernel_bitmask_5120_chain.svg) | 原型需要 3.125 MiB 的后继位图，清零占 22.51%。链上每行最多只命中一个后继。 |
+| 1,280 批，随机图，入度约 4，4 线程 | [火焰图](flamegraph_e2e_current_1280_sparse4.svg) | [火焰图](flamegraph_e2e_bitmask_1280_sparse4.svg) | 线程池还包含队列操作与条件变量通知。基线的 `_Hashtable::find` 占 8.91%。 |
 
-- 现行实现：[flamegraph_kernel_umap_1280_sparse4.svg](./flamegraph_kernel_umap_1280_sparse4.svg)（1,398 samples）
-- `bitmask_succ`：[flamegraph_kernel_bitmask_1280_sparse4.svg](./flamegraph_kernel_bitmask_1280_sparse4.svg)（1,310 samples）
-- **热点对比**：
-  - 现行 `kahn_umap`（`0.2246 ms`）：`std::_Hashtable::find` **30.19%** + `malloc` **10.80%** + `vector::_M_realloc_insert` **6.87%** + `cfree` **2.43%** + `operator new` **1.00%**；核心函数本体仅 **24.25%**。
-  - `bitmask_succ`（`0.0464 ms`，快 **4.84x**）：核心位扫描 **94.81%**，`libc memset` 清零仅 **4.73%**，零堆分配与哈希开销。
-
-### 3.2 `N = 2560, sparse4`（内核，位图 `800 KiB ⊂ 2 MiB L2`）
-
-- 现行实现：[flamegraph_kernel_umap_2560_sparse4.svg](./flamegraph_kernel_umap_2560_sparse4.svg)（1,395 samples）
-- `bitmask_succ`：[flamegraph_kernel_bitmask_2560_sparse4.svg](./flamegraph_kernel_bitmask_2560_sparse4.svg)（1,402 samples）
-- **热点对比**：
-  - 现行 `kahn_umap`（`0.4309 ms`）：随规模翻倍，`std::_Hashtable::find` 升至 **35.70%**，`malloc` **9.03%** + `_M_realloc_insert` **8.17%** + `cfree` **2.58%**，核心本体仅 **22.15%**。
-  - `bitmask_succ`（`0.1493 ms`，仍快 **2.89x**）：核心位扫描 **94.01%**，`libc memset` 清零仅 **5.92%**，仍在 2 MiB L2 Cache 内高效运行。
-
-### 3.3 `N = 5120, chain`（内核，位图 `3.125 MiB > 2 MiB L2`，现行实现反超）
-
-- 现行实现：[flamegraph_kernel_umap_5120_chain.svg](./flamegraph_kernel_umap_5120_chain.svg)（1,534 samples）
-- `bitmask_succ`：[flamegraph_kernel_bitmask_5120_chain.svg](./flamegraph_kernel_bitmask_5120_chain.svg)（1,475 samples）
-- **热点对比**：
-  - 现行 `kahn_umap`（`0.2419 ms`，**反超 `bitmask_succ` 1.24x**）：总操作量严格线性 `O(V + E)`，核心本体 **26.14%**、`_Hashtable::find` **20.53%**、`malloc`/`cfree`/`_M_realloc_insert` 共 **10.75%**。
-  - `bitmask_succ`（`0.2994 ms`）：位图达到 `3.125 MiB` **溢出单核 2 MiB L2 Cache**，`libc memset` 清零占比从 `4.73%` 飙升至 **22.51%**，其余 **76.81%** 耗在 L3 带宽上空扫 `409,600` 个 `uint64_t`（其中 **98.75%** 为 0）。
-
-### 3.4 `N = 1280, sparse4`（4 线程端到端线程池）
-
-- 现行实现：[flamegraph_e2e_current_1280_sparse4.svg](./flamegraph_e2e_current_1280_sparse4.svg)（258 user samples / ~1.5s）
-- `bitmask_succ`：[flamegraph_e2e_bitmask_1280_sparse4.svg](./flamegraph_e2e_bitmask_1280_sparse4.svg)（1,389 user samples / ~1.4s）
-- **热点对比**：
-  - 现行 `BlockingThreadPoolScheduler`：主线程在持有 `task_mutex` 时做 `unordered_map` 查表与堆分配，临界区过长诱发严重 futex 锁护航（1.5 秒仅采到 258 个用户态样本，绝大部分时间阻塞在内核等待；用户态采样中 `pthread_cond_wait` 及内部等待 >**35%**、`pthread_cond_signal` **9.30%**、`_Hashtable::find` **8.91%**）。
-  - `bitmask_succ`：临界区内仅做位运算，1.4 秒采到 1,389 个有效用户态样本，核心逻辑 `completeBatchLocked`（**20.37%**）+ `workerLoop`（**12.38%**）+ `submit`（**3.17%**），`pthread_cond_wait` 降至 **6.12%**。
-
----
-
+用户态采样展示了哪些调用路径占用 CPU。持锁时长、线程休眠时间和缓存未命中的代价需要分别测量。后续实验记录了[内核分段计时与空字率](../lab/results/exp2/summary.csv)和[窗口迁移时的持锁时间](../lab/results/exp4/events.csv)。
