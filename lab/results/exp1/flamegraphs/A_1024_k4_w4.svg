@@ -1,0 +1,1994 @@
+<?xml version="1.0" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg version="1.1" width="1200" height="486" onload="init(evt)" viewBox="0 0 1200 486" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<!-- Flame graph stack visualization. See https://github.com/brendangregg/FlameGraph for latest version, and http://www.brendangregg.com/flamegraphs.html for examples. -->
+<!-- NOTES:  -->
+<defs>
+	<linearGradient id="background" y1="0" y2="1" x1="0" x2="0" >
+		<stop stop-color="#eeeeee" offset="5%" />
+		<stop stop-color="#eeeeb0" offset="95%" />
+	</linearGradient>
+</defs>
+<style type="text/css">
+	text { font-family:Verdana; font-size:12px; fill:rgb(0,0,0); }
+	#search, #ignorecase { opacity:0.1; cursor:pointer; }
+	#search:hover, #search.show, #ignorecase:hover, #ignorecase.show { opacity:1; }
+	#subtitle { text-anchor:middle; font-color:rgb(160,160,160); }
+	#title { text-anchor:middle; font-size:17px}
+	#unzoom { cursor:pointer; }
+	#frames > *:hover { stroke:black; stroke-width:0.5; cursor:pointer; }
+	.hide { display:none; }
+	.parent { opacity:0.5; }
+</style>
+<script type="text/ecmascript">
+<![CDATA[
+	"use strict";
+	var details, searchbtn, unzoombtn, matchedtxt, svg, searching, currentSearchTerm, ignorecase, ignorecaseBtn;
+	function init(evt) {
+		details = document.getElementById("details").firstChild;
+		searchbtn = document.getElementById("search");
+		ignorecaseBtn = document.getElementById("ignorecase");
+		unzoombtn = document.getElementById("unzoom");
+		matchedtxt = document.getElementById("matched");
+		svg = document.getElementsByTagName("svg")[0];
+		searching = 0;
+		currentSearchTerm = null;
+
+		// use GET parameters to restore a flamegraphs state.
+		var params = get_params();
+		if (params.x && params.y)
+			zoom(find_group(document.querySelector('[x="' + params.x + '"][y="' + params.y + '"]')));
+                if (params.s) search(params.s);
+	}
+
+	// event listeners
+	window.addEventListener("click", function(e) {
+		var target = find_group(e.target);
+		if (target) {
+			if (target.nodeName == "a") {
+				if (e.ctrlKey === false) return;
+				e.preventDefault();
+			}
+			if (target.classList.contains("parent")) unzoom(true);
+			zoom(target);
+			if (!document.querySelector('.parent')) {
+				// we have basically done a clearzoom so clear the url
+				var params = get_params();
+				if (params.x) delete params.x;
+				if (params.y) delete params.y;
+				history.replaceState(null, null, parse_params(params));
+				unzoombtn.classList.add("hide");
+				return;
+			}
+
+			// set parameters for zoom state
+			var el = target.querySelector("rect");
+			if (el && el.attributes && el.attributes.y && el.attributes._orig_x) {
+				var params = get_params()
+				params.x = el.attributes._orig_x.value;
+				params.y = el.attributes.y.value;
+				history.replaceState(null, null, parse_params(params));
+			}
+		}
+		else if (e.target.id == "unzoom") clearzoom();
+		else if (e.target.id == "search") search_prompt();
+		else if (e.target.id == "ignorecase") toggle_ignorecase();
+	}, false)
+
+	// mouse-over for info
+	// show
+	window.addEventListener("mouseover", function(e) {
+		var target = find_group(e.target);
+		if (target) details.nodeValue = "Function: " + g_to_text(target);
+	}, false)
+
+	// clear
+	window.addEventListener("mouseout", function(e) {
+		var target = find_group(e.target);
+		if (target) details.nodeValue = ' ';
+	}, false)
+
+	// ctrl-F for search
+	// ctrl-I to toggle case-sensitive search
+	window.addEventListener("keydown",function (e) {
+		if (e.keyCode === 114 || (e.ctrlKey && e.keyCode === 70)) {
+			e.preventDefault();
+			search_prompt();
+		}
+		else if (e.ctrlKey && e.keyCode === 73) {
+			e.preventDefault();
+			toggle_ignorecase();
+		}
+	}, false)
+
+	// functions
+	function get_params() {
+		var params = {};
+		var paramsarr = window.location.search.substr(1).split('&');
+		for (var i = 0; i < paramsarr.length; ++i) {
+			var tmp = paramsarr[i].split("=");
+			if (!tmp[0] || !tmp[1]) continue;
+			params[tmp[0]]  = decodeURIComponent(tmp[1]);
+		}
+		return params;
+	}
+	function parse_params(params) {
+		var uri = "?";
+		for (var key in params) {
+			uri += key + '=' + encodeURIComponent(params[key]) + '&';
+		}
+		if (uri.slice(-1) == "&")
+			uri = uri.substring(0, uri.length - 1);
+		if (uri == '?')
+			uri = window.location.href.split('?')[0];
+		return uri;
+	}
+	function find_child(node, selector) {
+		var children = node.querySelectorAll(selector);
+		if (children.length) return children[0];
+	}
+	function find_group(node) {
+		var parent = node.parentElement;
+		if (!parent) return;
+		if (parent.id == "frames") return node;
+		return find_group(parent);
+	}
+	function orig_save(e, attr, val) {
+		if (e.attributes["_orig_" + attr] != undefined) return;
+		if (e.attributes[attr] == undefined) return;
+		if (val == undefined) val = e.attributes[attr].value;
+		e.setAttribute("_orig_" + attr, val);
+	}
+	function orig_load(e, attr) {
+		if (e.attributes["_orig_"+attr] == undefined) return;
+		e.attributes[attr].value = e.attributes["_orig_" + attr].value;
+		e.removeAttribute("_orig_"+attr);
+	}
+	function g_to_text(e) {
+		var text = find_child(e, "title").firstChild.nodeValue;
+		return (text)
+	}
+	function g_to_func(e) {
+		var func = g_to_text(e);
+		// if there's any manipulation we want to do to the function
+		// name before it's searched, do it here before returning.
+		return (func);
+	}
+	function update_text(e) {
+		var r = find_child(e, "rect");
+		var t = find_child(e, "text");
+		var w = parseFloat(r.attributes.width.value) -3;
+		var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+		t.attributes.x.value = parseFloat(r.attributes.x.value) + 3;
+
+		// Smaller than this size won't fit anything
+		if (w < 2 * 12 * 0.59) {
+			t.textContent = "";
+			return;
+		}
+
+		t.textContent = txt;
+		var sl = t.getSubStringLength(0, txt.length);
+		// check if only whitespace or if we can fit the entire string into width w
+		if (/^ *$/.test(txt) || sl < w)
+			return;
+
+		// this isn't perfect, but gives a good starting point
+		// and avoids calling getSubStringLength too often
+		var start = Math.floor((w/sl) * txt.length);
+		for (var x = start; x > 0; x = x-2) {
+			if (t.getSubStringLength(0, x + 2) <= w) {
+				t.textContent = txt.substring(0, x) + "..";
+				return;
+			}
+		}
+		t.textContent = "";
+	}
+
+	// zoom
+	function zoom_reset(e) {
+		if (e.attributes != undefined) {
+			orig_load(e, "x");
+			orig_load(e, "width");
+		}
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_reset(c[i]);
+		}
+	}
+	function zoom_child(e, x, ratio) {
+		if (e.attributes != undefined) {
+			if (e.attributes.x != undefined) {
+				orig_save(e, "x");
+				e.attributes.x.value = (parseFloat(e.attributes.x.value) - x - 10) * ratio + 10;
+				if (e.tagName == "text")
+					e.attributes.x.value = find_child(e.parentNode, "rect[x]").attributes.x.value + 3;
+			}
+			if (e.attributes.width != undefined) {
+				orig_save(e, "width");
+				e.attributes.width.value = parseFloat(e.attributes.width.value) * ratio;
+			}
+		}
+
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_child(c[i], x - 10, ratio);
+		}
+	}
+	function zoom_parent(e) {
+		if (e.attributes) {
+			if (e.attributes.x != undefined) {
+				orig_save(e, "x");
+				e.attributes.x.value = 10;
+			}
+			if (e.attributes.width != undefined) {
+				orig_save(e, "width");
+				e.attributes.width.value = parseInt(svg.width.baseVal.value) - (10 * 2);
+			}
+		}
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_parent(c[i]);
+		}
+	}
+	function zoom(node) {
+		var attr = find_child(node, "rect").attributes;
+		var width = parseFloat(attr.width.value);
+		var xmin = parseFloat(attr.x.value);
+		var xmax = parseFloat(xmin + width);
+		var ymin = parseFloat(attr.y.value);
+		var ratio = (svg.width.baseVal.value - 2 * 10) / width;
+
+		// XXX: Workaround for JavaScript float issues (fix me)
+		var fudge = 0.0001;
+
+		unzoombtn.classList.remove("hide");
+
+		var el = document.getElementById("frames").children;
+		for (var i = 0; i < el.length; i++) {
+			var e = el[i];
+			var a = find_child(e, "rect").attributes;
+			var ex = parseFloat(a.x.value);
+			var ew = parseFloat(a.width.value);
+			var upstack;
+			// Is it an ancestor
+			if (0 == 0) {
+				upstack = parseFloat(a.y.value) > ymin;
+			} else {
+				upstack = parseFloat(a.y.value) < ymin;
+			}
+			if (upstack) {
+				// Direct ancestor
+				if (ex <= xmin && (ex+ew+fudge) >= xmax) {
+					e.classList.add("parent");
+					zoom_parent(e);
+					update_text(e);
+				}
+				// not in current path
+				else
+					e.classList.add("hide");
+			}
+			// Children maybe
+			else {
+				// no common path
+				if (ex < xmin || ex + fudge >= xmax) {
+					e.classList.add("hide");
+				}
+				else {
+					zoom_child(e, xmin, ratio);
+					update_text(e);
+				}
+			}
+		}
+		search();
+	}
+	function unzoom(dont_update_text) {
+		unzoombtn.classList.add("hide");
+		var el = document.getElementById("frames").children;
+		for(var i = 0; i < el.length; i++) {
+			el[i].classList.remove("parent");
+			el[i].classList.remove("hide");
+			zoom_reset(el[i]);
+			if(!dont_update_text) update_text(el[i]);
+		}
+		search();
+	}
+	function clearzoom() {
+		unzoom();
+
+		// remove zoom state
+		var params = get_params();
+		if (params.x) delete params.x;
+		if (params.y) delete params.y;
+		history.replaceState(null, null, parse_params(params));
+	}
+
+	// search
+	function toggle_ignorecase() {
+		ignorecase = !ignorecase;
+		if (ignorecase) {
+			ignorecaseBtn.classList.add("show");
+		} else {
+			ignorecaseBtn.classList.remove("show");
+		}
+		reset_search();
+		search();
+	}
+	function reset_search() {
+		var el = document.querySelectorAll("#frames rect");
+		for (var i = 0; i < el.length; i++) {
+			orig_load(el[i], "fill")
+		}
+		var params = get_params();
+		delete params.s;
+		history.replaceState(null, null, parse_params(params));
+	}
+	function search_prompt() {
+		if (!searching) {
+			var term = prompt("Enter a search term (regexp " +
+			    "allowed, eg: ^ext4_)"
+			    + (ignorecase ? ", ignoring case" : "")
+			    + "\nPress Ctrl-i to toggle case sensitivity", "");
+			if (term != null) search(term);
+		} else {
+			reset_search();
+			searching = 0;
+			currentSearchTerm = null;
+			searchbtn.classList.remove("show");
+			searchbtn.firstChild.nodeValue = "Search"
+			matchedtxt.classList.add("hide");
+			matchedtxt.firstChild.nodeValue = ""
+		}
+	}
+	function search(term) {
+		if (term) currentSearchTerm = term;
+		if (currentSearchTerm === null) return;
+
+		var re = new RegExp(currentSearchTerm, ignorecase ? 'i' : '');
+		var el = document.getElementById("frames").children;
+		var matches = new Object();
+		var maxwidth = 0;
+		for (var i = 0; i < el.length; i++) {
+			var e = el[i];
+			var func = g_to_func(e);
+			var rect = find_child(e, "rect");
+			if (func == null || rect == null)
+				continue;
+
+			// Save max width. Only works as we have a root frame
+			var w = parseFloat(rect.attributes.width.value);
+			if (w > maxwidth)
+				maxwidth = w;
+
+			if (func.match(re)) {
+				// highlight
+				var x = parseFloat(rect.attributes.x.value);
+				orig_save(rect, "fill");
+				rect.attributes.fill.value = "rgb(230,0,230)";
+
+				// remember matches
+				if (matches[x] == undefined) {
+					matches[x] = w;
+				} else {
+					if (w > matches[x]) {
+						// overwrite with parent
+						matches[x] = w;
+					}
+				}
+				searching = 1;
+			}
+		}
+		if (!searching)
+			return;
+		var params = get_params();
+		params.s = currentSearchTerm;
+		history.replaceState(null, null, parse_params(params));
+
+		searchbtn.classList.add("show");
+		searchbtn.firstChild.nodeValue = "Reset Search";
+
+		// calculate percent matched, excluding vertical overlap
+		var count = 0;
+		var lastx = -1;
+		var lastw = 0;
+		var keys = Array();
+		for (k in matches) {
+			if (matches.hasOwnProperty(k))
+				keys.push(k);
+		}
+		// sort the matched frames by their x location
+		// ascending, then width descending
+		keys.sort(function(a, b){
+			return a - b;
+		});
+		// Step through frames saving only the biggest bottom-up frames
+		// thanks to the sort order. This relies on the tree property
+		// where children are always smaller than their parents.
+		var fudge = 0.0001;	// JavaScript floating point
+		for (var k in keys) {
+			var x = parseFloat(keys[k]);
+			var w = matches[keys[k]];
+			if (x >= lastx + lastw - fudge) {
+				count += w;
+				lastx = x;
+				lastw = w;
+			}
+		}
+		// display matched percent
+		matchedtxt.classList.remove("hide");
+		var pct = 100 * count / maxwidth;
+		if (pct != 100) pct = pct.toFixed(1)
+		matchedtxt.firstChild.nodeValue = "Matched: " + pct + "%";
+	}
+]]>
+</script>
+<rect x="0.0" y="0" width="1200.0" height="486.0" fill="url(#background)"  />
+<text id="title" x="600.00" y="24" >Lab 02 A_1024_k4_w4</text>
+<text id="details" x="10.00" y="469" > </text>
+<text id="unzoom" x="10.00" y="24" class="hide">Reset Zoom</text>
+<text id="search" x="1090.00" y="24" >Search</text>
+<text id="ignorecase" x="1174.00" y="24" >ic</text>
+<text id="matched" x="1090.00" y="469" > </text>
+<g id="frames">
+<g >
+<title>_int_free_maybe_trim (1 samples, 0.04%)</title><rect x="235.7" y="261" width="0.6" height="15.0" fill="rgb(254,226,54)" rx="2" ry="2" />
+<text  x="238.72" y="271.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Hashtable_base&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_equals (7 samples, 0.31%)</title><rect x="268.6" y="213" width="3.7" height="15.0" fill="rgb(210,27,6)" rx="2" ry="2" />
+<text  x="271.57" y="223.5" ></text>
+</g>
+<g >
+<title>pthread_cond_signal@@GLIBC_2.3.2 (74 samples, 3.32%)</title><rect x="1107.3" y="213" width="39.3" height="15.0" fill="rgb(254,229,54)" rx="2" ry="2" />
+<text  x="1110.34" y="223.5" >pth..</text>
+</g>
+<g >
+<title>std::vector&lt;int, std::allocator&lt;int&gt; &gt;::vector (3 samples, 0.13%)</title><rect x="1062.3" y="213" width="1.6" height="15.0" fill="rgb(216,53,12)" rx="2" ry="2" />
+<text  x="1065.30" y="223.5" ></text>
+</g>
+<g >
+<title>__GI___lll_lock_wait (42 samples, 1.89%)</title><rect x="302.0" y="309" width="22.2" height="15.0" fill="rgb(226,96,23)" rx="2" ry="2" />
+<text  x="304.95" y="319.5" >_..</text>
+</g>
+<g >
+<title>std::_Vector_base&lt;int, std::allocator&lt;int&gt; &gt;::~_Vector_base (28 samples, 1.26%)</title><rect x="275.5" y="277" width="14.8" height="15.0" fill="rgb(251,213,51)" rx="2" ry="2" />
+<text  x="278.46" y="287.5" ></text>
+</g>
+<g >
+<title>std::deque&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem, std::allocator&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; &gt;::_M_reallocate_map (1 samples, 0.04%)</title><rect x="1081.9" y="165" width="0.5" height="15.0" fill="rgb(251,211,50)" rx="2" ry="2" />
+<text  x="1084.91" y="175.5" ></text>
+</g>
+<g >
+<title>call_init (934 samples, 41.94%)</title><rect x="695.1" y="373" width="494.9" height="15.0" fill="rgb(221,77,18)" rx="2" ry="2" />
+<text  x="698.11" y="383.5" >call_init</text>
+</g>
+<g >
+<title>std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;::_M_dispose (1 samples, 0.04%)</title><rect x="1188.9" y="197" width="0.6" height="15.0" fill="rgb(251,215,51)" rx="2" ry="2" />
+<text  x="1191.94" y="207.5" ></text>
+</g>
+<g >
+<title>operator new (151 samples, 6.78%)</title><rect x="880.0" y="117" width="80.0" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="883.03" y="127.5" >operator ..</text>
+</g>
+<g >
+<title>std::ostream::put (1 samples, 0.04%)</title><rect x="1189.5" y="261" width="0.5" height="15.0" fill="rgb(219,64,15)" rx="2" ry="2" />
+<text  x="1192.47" y="271.5" ></text>
+</g>
+<g >
+<title>elf_dynamic_do_Rela (1 samples, 0.04%)</title><rect x="694.6" y="277" width="0.5" height="15.0" fill="rgb(207,10,2)" rx="2" ry="2" />
+<text  x="697.58" y="287.5" ></text>
+</g>
+<g >
+<title>__GI___lll_lock_wake (28 samples, 1.26%)</title><rect x="444.5" y="277" width="14.8" height="15.0" fill="rgb(210,23,5)" rx="2" ry="2" />
+<text  x="447.49" y="287.5" ></text>
+</g>
+<g >
+<title>__condvar_acquire_lock (1 samples, 0.04%)</title><rect x="578.5" y="309" width="0.6" height="15.0" fill="rgb(205,3,0)" rx="2" ry="2" />
+<text  x="581.54" y="319.5" ></text>
+</g>
+<g >
+<title>std::lock_guard&lt;std::mutex&gt;::~lock_guard (1 samples, 0.04%)</title><rect x="357.6" y="341" width="0.5" height="15.0" fill="rgb(221,75,18)" rx="2" ry="2" />
+<text  x="360.59" y="351.5" ></text>
+</g>
+<g >
+<title>std::unique_lock&lt;std::mutex&gt;::unlock (119 samples, 5.34%)</title><rect x="444.0" y="325" width="63.0" height="15.0" fill="rgb(210,23,5)" rx="2" ry="2" />
+<text  x="446.96" y="335.5" >std::u..</text>
+</g>
+<g >
+<title>task_scheduler::BlockingThreadPoolScheduler::WorkItem&amp; std::deque&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem, std::allocator&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; &gt;::emplace_back&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; (34 samples, 1.53%)</title><rect x="1064.4" y="197" width="18.0" height="15.0" fill="rgb(217,59,14)" rx="2" ry="2" />
+<text  x="1067.42" y="207.5" ></text>
+</g>
+<g >
+<title>__GI___lll_lock_wait (49 samples, 2.20%)</title><rect x="963.7" y="181" width="26.0" height="15.0" fill="rgb(226,96,23)" rx="2" ry="2" />
+<text  x="966.75" y="191.5" >_..</text>
+</g>
+<g >
+<title>bool nlohmann::json_abi_v3_12_0::detail::parser&lt;nlohmann::json_abi_v3_12_0::basic_json&lt;std::map, std::vector, std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;, bool, long, unsigned long, double, std::allocator, nlohmann::json_abi_v3_12_0::adl_serializer, std::vector&lt;unsigned char, std::allocator&lt;unsigned char&gt; &gt;, void&gt;, nlohmann::json_abi_v3_12_0::detail::input_stream_adapter, false&gt;::sax_parse_internal&lt;nlohmann::json_abi_v3_12_0::detail::json_sax_dom_parser&lt;nlohmann::json_abi_v3_12_0::basic_json&lt;std::map, std::vector, std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;, bool, long, unsigned long, double, std::allocator, nlohmann::json_abi_v3_12_0::adl_serializer, std::vector&lt;unsigned char, std::allocator&lt;unsigned char&gt; &gt;, void&gt;, nlohmann::json_abi_v3_12_0::detail::input_stream_adapter, true, nlohmann::json_abi_v3_12_0::detail::lexer&lt;nlohmann::json_abi_v3_12_0::basic_json&lt;std::map, std::vector, std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;, bool, long, unsigned long, double, std::allocator, nlohmann::json_abi_v3_12_0::adl_serializer, std::vector&lt;unsigned char, std::allocator&lt;unsigned char&gt; &gt;, void&gt;, nlohmann::json_abi_v3_12_0::detail::input_stream_adapter, false&gt; &gt; &gt; (1 samples, 0.04%)</title><rect x="1188.9" y="101" width="0.6" height="15.0" fill="rgb(225,95,22)" rx="2" ry="2" />
+<text  x="1191.94" y="111.5" ></text>
+</g>
+<g >
+<title>__GI___pthread_mutex_unlock_usercnt (76 samples, 3.41%)</title><rect x="1146.6" y="197" width="40.2" height="15.0" fill="rgb(231,123,29)" rx="2" ry="2" />
+<text  x="1149.55" y="207.5" >__G..</text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_bucket_index (2 samples, 0.09%)</title><rect x="250.0" y="261" width="1.1" height="15.0" fill="rgb(239,156,37)" rx="2" ry="2" />
+<text  x="253.03" y="271.5" ></text>
+</g>
+<g >
+<title>void std::_Destroy&lt;std::vector&lt;int, std::allocator&lt;int&gt; &gt;*&gt; (94 samples, 4.22%)</title><rect x="784.1" y="213" width="49.8" height="15.0" fill="rgb(233,128,30)" rx="2" ry="2" />
+<text  x="787.13" y="223.5" >void ..</text>
+</g>
+<g >
+<title>std::__detail::_Hash_code_base&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::__detail::_Select1st, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, false&gt;::_M_hash_code (3 samples, 0.13%)</title><rect x="272.3" y="229" width="1.6" height="15.0" fill="rgb(212,32,7)" rx="2" ry="2" />
+<text  x="275.28" y="239.5" ></text>
+</g>
+<g >
+<title>std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;::~basic_string (1 samples, 0.04%)</title><rect x="1188.9" y="213" width="0.6" height="15.0" fill="rgb(248,201,48)" rx="2" ry="2" />
+<text  x="1191.94" y="223.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_bucket_index (11 samples, 0.49%)</title><rect x="1027.3" y="181" width="5.9" height="15.0" fill="rgb(239,156,37)" rx="2" ry="2" />
+<text  x="1030.33" y="191.5" ></text>
+</g>
+<g >
+<title>std::__new_allocator&lt;int&gt;::allocate (13 samples, 0.58%)</title><rect x="1051.2" y="165" width="6.9" height="15.0" fill="rgb(212,34,8)" rx="2" ry="2" />
+<text  x="1054.18" y="175.5" ></text>
+</g>
+<g >
+<title>operator new (3 samples, 0.13%)</title><rect x="707.8" y="245" width="1.6" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="710.83" y="255.5" ></text>
+</g>
+<g >
+<title>pthread_cond_wait@@GLIBC_2.3.2 (115 samples, 5.16%)</title><rect x="629.4" y="325" width="60.9" height="15.0" fill="rgb(253,221,53)" rx="2" ry="2" />
+<text  x="632.41" y="335.5" >pthrea..</text>
+</g>
+<g >
+<title>std::unique_lock&lt;std::mutex&gt;::lock (161 samples, 7.23%)</title><rect x="358.1" y="325" width="85.3" height="15.0" fill="rgb(226,99,23)" rx="2" ry="2" />
+<text  x="361.12" y="335.5" >std::uniqu..</text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_locate (22 samples, 0.99%)</title><rect x="865.2" y="181" width="11.7" height="15.0" fill="rgb(253,225,53)" rx="2" ry="2" />
+<text  x="868.20" y="191.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Mod_range_hashing::operator (1 samples, 0.04%)</title><rect x="862.0" y="117" width="0.5" height="15.0" fill="rgb(230,116,27)" rx="2" ry="2" />
+<text  x="865.02" y="127.5" ></text>
+</g>
+<g >
+<title>pthread_cond_broadcast@@GLIBC_2.3.2 (1 samples, 0.04%)</title><rect x="79.9" y="341" width="0.6" height="15.0" fill="rgb(208,17,4)" rx="2" ry="2" />
+<text  x="82.94" y="351.5" ></text>
+</g>
+<g >
+<title>__condvar_switch_g1 (15 samples, 0.67%)</title><rect x="1130.7" y="197" width="7.9" height="15.0" fill="rgb(237,150,36)" rx="2" ry="2" />
+<text  x="1133.66" y="207.5" ></text>
+</g>
+<g >
+<title>_int_free_merge_chunk (1 samples, 0.04%)</title><rect x="694.1" y="325" width="0.5" height="15.0" fill="rgb(240,163,39)" rx="2" ry="2" />
+<text  x="697.05" y="335.5" ></text>
+</g>
+<g >
+<title>lll_mutex_lock_optimized (59 samples, 2.65%)</title><rect x="412.2" y="277" width="31.2" height="15.0" fill="rgb(209,22,5)" rx="2" ry="2" />
+<text  x="415.16" y="287.5" >ll..</text>
+</g>
+<g >
+<title>std::__detail::_Hash_code_base&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::__detail::_Select1st, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, false&gt;::_M_bucket_index (3 samples, 0.13%)</title><rect x="298.8" y="197" width="1.6" height="15.0" fill="rgb(246,190,45)" rx="2" ry="2" />
+<text  x="301.77" y="207.5" ></text>
+</g>
+<g >
+<title>std::operator- (3 samples, 0.13%)</title><rect x="855.7" y="213" width="1.5" height="15.0" fill="rgb(226,98,23)" rx="2" ry="2" />
+<text  x="858.66" y="223.5" ></text>
+</g>
+<g >
+<title>nlohmann::json_abi_v3_12_0::detail::lexer&lt;nlohmann::json_abi_v3_12_0::basic_json&lt;std::map, std::vector, std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;, bool, long, unsigned long, double, std::allocator, nlohmann::json_abi_v3_12_0::adl_serializer, std::vector&lt;unsigned char, std::allocator&lt;unsigned char&gt; &gt;, void&gt;, nlohmann::json_abi_v3_12_0::detail::input_stream_adapter, false&gt;::current_is_whitespace (1 samples, 0.04%)</title><rect x="1188.9" y="37" width="0.6" height="15.0" fill="rgb(253,225,53)" rx="2" ry="2" />
+<text  x="1191.94" y="47.5" ></text>
+</g>
+<g >
+<title>void std::allocator_traits&lt;std::allocator&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; &gt;::construct&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem, task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; (22 samples, 0.99%)</title><rect x="1065.0" y="181" width="11.6" height="15.0" fill="rgb(242,171,41)" rx="2" ry="2" />
+<text  x="1067.95" y="191.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Hashtable_base&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_equals (9 samples, 0.40%)</title><rect x="1045.3" y="165" width="4.8" height="15.0" fill="rgb(210,27,6)" rx="2" ry="2" />
+<text  x="1048.35" y="175.5" ></text>
+</g>
+<g >
+<title>cfree@GLIBC_2.2.5 (2 samples, 0.09%)</title><rect x="706.2" y="245" width="1.1" height="15.0" fill="rgb(233,131,31)" rx="2" ry="2" />
+<text  x="709.24" y="255.5" ></text>
+</g>
+<g >
+<title>operator delete (4 samples, 0.18%)</title><rect x="113.3" y="293" width="2.1" height="15.0" fill="rgb(247,196,46)" rx="2" ry="2" />
+<text  x="116.32" y="303.5" ></text>
+</g>
+<g >
+<title>__pthread_mutex_cond_lock (1 samples, 0.04%)</title><rect x="625.2" y="325" width="0.5" height="15.0" fill="rgb(243,176,42)" rx="2" ry="2" />
+<text  x="628.17" y="335.5" ></text>
+</g>
+<g >
+<title>std::_Vector_base&lt;int, std::allocator&lt;int&gt; &gt;::_M_deallocate (2 samples, 0.09%)</title><rect x="248.4" y="149" width="1.1" height="15.0" fill="rgb(217,59,14)" rx="2" ry="2" />
+<text  x="251.44" y="159.5" ></text>
+</g>
+<g >
+<title>futex_wait (13 samples, 0.58%)</title><rect x="982.8" y="165" width="6.9" height="15.0" fill="rgb(235,138,33)" rx="2" ry="2" />
+<text  x="985.82" y="175.5" ></text>
+</g>
+<g >
+<title>_start (934 samples, 41.94%)</title><rect x="695.1" y="405" width="494.9" height="15.0" fill="rgb(245,185,44)" rx="2" ry="2" />
+<text  x="698.11" y="415.5" >_start</text>
+</g>
+<g >
+<title>std::operator- (3 samples, 0.13%)</title><rect x="297.2" y="261" width="1.6" height="15.0" fill="rgb(226,98,23)" rx="2" ry="2" />
+<text  x="300.18" y="271.5" ></text>
+</g>
+<g >
+<title>std::unique_lock&lt;std::mutex&gt;::unique_lock (115 samples, 5.16%)</title><rect x="962.7" y="229" width="60.9" height="15.0" fill="rgb(229,114,27)" rx="2" ry="2" />
+<text  x="965.69" y="239.5" >std::u..</text>
+</g>
+<g >
+<title>__libc_malloc2 (60 samples, 2.69%)</title><rect x="752.3" y="53" width="31.8" height="15.0" fill="rgb(218,61,14)" rx="2" ry="2" />
+<text  x="755.33" y="63.5" >__..</text>
+</g>
+<g >
+<title>_int_free_merge_chunk (6 samples, 0.27%)</title><rect x="86.8" y="277" width="3.2" height="15.0" fill="rgb(240,163,39)" rx="2" ry="2" />
+<text  x="89.83" y="287.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Mod_range_hashing::operator (25 samples, 1.12%)</title><rect x="507.5" y="245" width="13.3" height="15.0" fill="rgb(230,116,27)" rx="2" ry="2" />
+<text  x="510.54" y="255.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Hash_code_base&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::__detail::_Select1st, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, false&gt;::_M_bucket_index (2 samples, 0.09%)</title><rect x="250.0" y="245" width="1.1" height="15.0" fill="rgb(246,190,45)" rx="2" ry="2" />
+<text  x="253.03" y="255.5" ></text>
+</g>
+<g >
+<title>unsigned long const&amp; std::max&lt;unsigned long&gt; (1 samples, 0.04%)</title><rect x="1059.1" y="181" width="0.6" height="15.0" fill="rgb(244,183,43)" rx="2" ry="2" />
+<text  x="1062.12" y="191.5" ></text>
+</g>
+<g >
+<title>pthread_mutex_lock@@GLIBC_2.2.5 (62 samples, 2.78%)</title><rect x="324.7" y="309" width="32.9" height="15.0" fill="rgb(244,179,42)" rx="2" ry="2" />
+<text  x="327.74" y="319.5" >pt..</text>
+</g>
+<g >
+<title>std::__detail::_Hash_code_base&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::__detail::_Select1st, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, false&gt;::_M_bucket_index (1 samples, 0.04%)</title><rect x="862.0" y="133" width="0.5" height="15.0" fill="rgb(246,190,45)" rx="2" ry="2" />
+<text  x="865.02" y="143.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_locate (51 samples, 2.29%)</title><rect x="1023.6" y="197" width="27.0" height="15.0" fill="rgb(253,225,53)" rx="2" ry="2" />
+<text  x="1026.62" y="207.5" >s..</text>
+</g>
+<g >
+<title>std::allocator_traits&lt;std::allocator&lt;int&gt; &gt;::deallocate (28 samples, 1.26%)</title><rect x="275.5" y="245" width="14.8" height="15.0" fill="rgb(250,207,49)" rx="2" ry="2" />
+<text  x="278.46" y="255.5" ></text>
+</g>
+<g >
+<title>main (934 samples, 41.94%)</title><rect x="695.1" y="341" width="494.9" height="15.0" fill="rgb(243,179,42)" rx="2" ry="2" />
+<text  x="698.11" y="351.5" >main</text>
+</g>
+<g >
+<title>void std::allocator_traits&lt;std::allocator&lt;std::__detail::_Hash_node&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, false&gt; &gt; &gt;::construct&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, int const&amp;, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; (158 samples, 7.09%)</title><rect x="878.4" y="165" width="83.8" height="15.0" fill="rgb(210,27,6)" rx="2" ry="2" />
+<text  x="881.44" y="175.5" >void std:..</text>
+</g>
+<g >
+<title>task_scheduler::BlockingThreadPoolScheduler::WorkItem** std::__copy_move_a2&lt;false, task_scheduler::BlockingThreadPoolScheduler::WorkItem**, task_scheduler::BlockingThreadPoolScheduler::WorkItem**, task_scheduler::BlockingThreadPoolScheduler::WorkItem**&gt; (1 samples, 0.04%)</title><rect x="296.7" y="165" width="0.5" height="15.0" fill="rgb(245,185,44)" rx="2" ry="2" />
+<text  x="299.65" y="175.5" ></text>
+</g>
+<g >
+<title>__gnu_cxx::__normal_iterator&lt;int const*, std::vector&lt;int, std::allocator&lt;int&gt; &gt; &gt;::operator++ (4 samples, 0.18%)</title><rect x="853.5" y="229" width="2.2" height="15.0" fill="rgb(206,6,1)" rx="2" ry="2" />
+<text  x="856.54" y="239.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_erase (250 samples, 11.23%)</title><rect x="117.0" y="277" width="132.5" height="15.0" fill="rgb(225,95,22)" rx="2" ry="2" />
+<text  x="120.03" y="287.5" >std::_Hashtable&lt;..</text>
+</g>
+<g >
+<title>std::__detail::_Hash_code_base&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::__detail::_Select1st, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, false&gt;::_M_bucket_index (12 samples, 0.54%)</title><rect x="236.8" y="245" width="6.3" height="15.0" fill="rgb(246,190,45)" rx="2" ry="2" />
+<text  x="239.78" y="255.5" ></text>
+</g>
+<g >
+<title>std::operator- (397 samples, 17.83%)</title><rect x="90.5" y="325" width="210.4" height="15.0" fill="rgb(226,98,23)" rx="2" ry="2" />
+<text  x="93.54" y="335.5" >std::operator-</text>
+</g>
+<g >
+<title>__GI___pthread_mutex_unlock_usercnt (1 samples, 0.04%)</title><rect x="62.5" y="341" width="0.5" height="15.0" fill="rgb(231,123,29)" rx="2" ry="2" />
+<text  x="65.46" y="351.5" ></text>
+</g>
+<g >
+<title>__gthread_mutex_unlock (119 samples, 5.34%)</title><rect x="444.0" y="293" width="63.0" height="15.0" fill="rgb(212,32,7)" rx="2" ry="2" />
+<text  x="446.96" y="303.5" >__gthr..</text>
+</g>
+<g >
+<title>pthread_mutex_unlock@plt (3 samples, 0.13%)</title><rect x="63.0" y="357" width="1.6" height="15.0" fill="rgb(247,194,46)" rx="2" ry="2" />
+<text  x="65.99" y="367.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Hash_node&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, false&gt;* std::__detail::_Hashtable_alloc&lt;std::allocator&lt;std::__detail::_Hash_node&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, false&gt; &gt; &gt;::_M_allocate_node&lt;int const&amp;, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; (161 samples, 7.23%)</title><rect x="876.9" y="181" width="85.3" height="15.0" fill="rgb(227,101,24)" rx="2" ry="2" />
+<text  x="879.85" y="191.5" >std::__det..</text>
+</g>
+<g >
+<title>std::_Vector_base&lt;int, std::allocator&lt;int&gt; &gt;::~_Vector_base (2 samples, 0.09%)</title><rect x="248.4" y="165" width="1.1" height="15.0" fill="rgb(251,213,51)" rx="2" ry="2" />
+<text  x="251.44" y="175.5" ></text>
+</g>
+<g >
+<title>pthread_mutex_unlock@@GLIBC_2.2.5 (76 samples, 3.41%)</title><rect x="1146.6" y="213" width="40.2" height="15.0" fill="rgb(227,104,24)" rx="2" ry="2" />
+<text  x="1149.55" y="223.5" >pth..</text>
+</g>
+<g >
+<title>start_thread (1,292 samples, 58.02%)</title><rect x="10.0" y="389" width="684.6" height="15.0" fill="rgb(212,34,8)" rx="2" ry="2" />
+<text  x="13.00" y="399.5" >start_thread</text>
+</g>
+<g >
+<title>std::unordered_map&lt;int, task_scheduler::BlockingThreadPoolScheduler::BatchState, std::hash&lt;int&gt;, std::equal_to&lt;int&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt; &gt;::at (6 samples, 0.27%)</title><rect x="1085.1" y="213" width="3.2" height="15.0" fill="rgb(205,1,0)" rx="2" ry="2" />
+<text  x="1088.09" y="223.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::find (6 samples, 0.27%)</title><rect x="1085.1" y="181" width="3.2" height="15.0" fill="rgb(217,58,13)" rx="2" ry="2" />
+<text  x="1088.09" y="191.5" ></text>
+</g>
+<g >
+<title>__libc_start_call_main (934 samples, 41.94%)</title><rect x="695.1" y="357" width="494.9" height="15.0" fill="rgb(210,26,6)" rx="2" ry="2" />
+<text  x="698.11" y="367.5" >__libc_start_call_main</text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_locate (4 samples, 0.18%)</title><rect x="298.8" y="229" width="2.1" height="15.0" fill="rgb(253,225,53)" rx="2" ry="2" />
+<text  x="301.77" y="239.5" ></text>
+</g>
+<g >
+<title>std::_Vector_base&lt;int, std::allocator&lt;int&gt; &gt;::_Vector_base (3 samples, 0.13%)</title><rect x="1062.3" y="197" width="1.6" height="15.0" fill="rgb(215,47,11)" rx="2" ry="2" />
+<text  x="1065.30" y="207.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Mod_range_hashing::operator (3 samples, 0.13%)</title><rect x="298.8" y="181" width="1.6" height="15.0" fill="rgb(230,116,27)" rx="2" ry="2" />
+<text  x="301.77" y="191.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Mod_range_hashing::operator (3 samples, 0.13%)</title><rect x="258.5" y="197" width="1.6" height="15.0" fill="rgb(230,116,27)" rx="2" ry="2" />
+<text  x="261.50" y="207.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_bucket_index (12 samples, 0.54%)</title><rect x="236.8" y="261" width="6.3" height="15.0" fill="rgb(239,156,37)" rx="2" ry="2" />
+<text  x="239.78" y="271.5" ></text>
+</g>
+<g >
+<title>nlohmann::json_abi_v3_12_0::basic_json&lt;std::map, std::vector, std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;, bool, long, unsigned long, double, std::allocator, nlohmann::json_abi_v3_12_0::adl_serializer, std::vector&lt;unsigned char, std::allocator&lt;unsigned char&gt; &gt;, void&gt; nlohmann::json_abi_v3_12_0::basic_json&lt;std::map, std::vector, std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;, bool, long, unsigned long, double, std::allocator, nlohmann::json_abi_v3_12_0::adl_serializer, std::vector&lt;unsigned char, std::allocator&lt;unsigned char&gt; &gt;, void&gt;::parse_impl&lt;nlohmann::json_abi_v3_12_0::detail::input_stream_adapter&gt; (1 samples, 0.04%)</title><rect x="1188.9" y="261" width="0.6" height="15.0" fill="rgb(222,80,19)" rx="2" ry="2" />
+<text  x="1191.94" y="271.5" ></text>
+</g>
+<g >
+<title>void std::deque&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem, std::allocator&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; &gt;::_M_push_back_aux&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; (1 samples, 0.04%)</title><rect x="296.7" y="245" width="0.5" height="15.0" fill="rgb(206,6,1)" rx="2" ry="2" />
+<text  x="299.65" y="255.5" ></text>
+</g>
+<g >
+<title>std::equal_to&lt;int&gt;::operator (9 samples, 0.40%)</title><rect x="1045.3" y="133" width="4.8" height="15.0" fill="rgb(248,201,48)" rx="2" ry="2" />
+<text  x="1048.35" y="143.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Prime_rehash_policy::_M_need_rehash (1 samples, 0.04%)</title><rect x="962.2" y="181" width="0.5" height="15.0" fill="rgb(228,109,26)" rx="2" ry="2" />
+<text  x="965.16" y="191.5" ></text>
+</g>
+<g >
+<title>task_scheduler::BlockingThreadPoolScheduler::workerLoop (1,178 samples, 52.90%)</title><rect x="66.2" y="357" width="624.1" height="15.0" fill="rgb(206,6,1)" rx="2" ry="2" />
+<text  x="69.17" y="367.5" >task_scheduler::BlockingThreadPoolScheduler::workerLoop</text>
+</g>
+<g >
+<title>nlohmann::json_abi_v3_12_0::detail::parser&lt;nlohmann::json_abi_v3_12_0::basic_json&lt;std::map, std::vector, std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;, bool, long, unsigned long, double, std::allocator, nlohmann::json_abi_v3_12_0::adl_serializer, std::vector&lt;unsigned char, std::allocator&lt;unsigned char&gt; &gt;, void&gt;, nlohmann::json_abi_v3_12_0::detail::input_stream_adapter, false&gt;::parse (1 samples, 0.04%)</title><rect x="1188.9" y="149" width="0.6" height="15.0" fill="rgb(252,219,52)" rx="2" ry="2" />
+<text  x="1191.94" y="159.5" ></text>
+</g>
+<g >
+<title>_int_free_maybe_trim (5 samples, 0.22%)</title><rect x="188.6" y="245" width="2.6" height="15.0" fill="rgb(254,226,54)" rx="2" ry="2" />
+<text  x="191.56" y="255.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Hashtable_base&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_equals (2 samples, 0.09%)</title><rect x="1087.2" y="133" width="1.1" height="15.0" fill="rgb(210,27,6)" rx="2" ry="2" />
+<text  x="1090.21" y="143.5" ></text>
+</g>
+<g >
+<title>futex_wait (31 samples, 1.39%)</title><rect x="378.8" y="277" width="16.4" height="15.0" fill="rgb(235,138,33)" rx="2" ry="2" />
+<text  x="381.78" y="287.5" ></text>
+</g>
+<g >
+<title>cfree@GLIBC_2.2.5 (3 samples, 0.13%)</title><rect x="111.7" y="293" width="1.6" height="15.0" fill="rgb(233,131,31)" rx="2" ry="2" />
+<text  x="114.73" y="303.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_bucket_index (3 samples, 0.13%)</title><rect x="298.8" y="213" width="1.6" height="15.0" fill="rgb(239,156,37)" rx="2" ry="2" />
+<text  x="301.77" y="223.5" ></text>
+</g>
+<g >
+<title>testTask::executeTask (7 samples, 0.31%)</title><rect x="690.3" y="357" width="3.8" height="15.0" fill="rgb(236,143,34)" rx="2" ry="2" />
+<text  x="693.34" y="367.5" ></text>
+</g>
+<g >
+<title>malloc@plt (1 samples, 0.04%)</title><rect x="1052.8" y="149" width="0.5" height="15.0" fill="rgb(246,192,46)" rx="2" ry="2" />
+<text  x="1055.77" y="159.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_insert_unique_node (3 samples, 0.13%)</title><rect x="747.6" y="245" width="1.6" height="15.0" fill="rgb(230,116,27)" rx="2" ry="2" />
+<text  x="750.57" y="255.5" ></text>
+</g>
+<g >
+<title>_int_malloc (7 samples, 0.31%)</title><rect x="1078.2" y="133" width="3.7" height="15.0" fill="rgb(215,47,11)" rx="2" ry="2" />
+<text  x="1081.20" y="143.5" ></text>
+</g>
+<g >
+<title>bench (2,227 samples, 100.00%)</title><rect x="10.0" y="421" width="1180.0" height="15.0" fill="rgb(206,4,1)" rx="2" ry="2" />
+<text  x="13.00" y="431.5" >bench</text>
+</g>
+<g >
+<title>std::equal_to&lt;int&gt;::operator (2 samples, 0.09%)</title><rect x="1087.2" y="101" width="1.1" height="15.0" fill="rgb(248,201,48)" rx="2" ry="2" />
+<text  x="1090.21" y="111.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;std::vector&lt;int, std::allocator&lt;int&gt; &gt;, std::allocator&lt;std::vector&lt;int, std::allocator&lt;int&gt; &gt; &gt; &gt;::vector (64 samples, 2.87%)</title><rect x="750.2" y="245" width="33.9" height="15.0" fill="rgb(205,2,0)" rx="2" ry="2" />
+<text  x="753.22" y="255.5" >st..</text>
+</g>
+<g >
+<title>task_scheduler::BlockingThreadPoolScheduler::completeBatch (1 samples, 0.04%)</title><rect x="65.6" y="357" width="0.6" height="15.0" fill="rgb(207,11,2)" rx="2" ry="2" />
+<text  x="68.64" y="367.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Map_base&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt;, true&gt;::at (88 samples, 3.95%)</title><rect x="507.0" y="325" width="46.6" height="15.0" fill="rgb(229,112,26)" rx="2" ry="2" />
+<text  x="510.01" y="335.5" >std:..</text>
+</g>
+<g >
+<title>pthread_cond_signal@@GLIBC_2.3.2 (6 samples, 0.27%)</title><rect x="10.5" y="357" width="3.2" height="15.0" fill="rgb(254,229,54)" rx="2" ry="2" />
+<text  x="13.53" y="367.5" ></text>
+</g>
+<g >
+<title>std::lock_guard&lt;std::mutex&gt;::lock_guard (107 samples, 4.80%)</title><rect x="300.9" y="341" width="56.7" height="15.0" fill="rgb(235,139,33)" rx="2" ry="2" />
+<text  x="303.89" y="351.5" >std::l..</text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_locate (6 samples, 0.27%)</title><rect x="1085.1" y="165" width="3.2" height="15.0" fill="rgb(253,225,53)" rx="2" ry="2" />
+<text  x="1088.09" y="175.5" ></text>
+</g>
+<g >
+<title>task_scheduler::BlockingThreadPoolScheduler::completeBatch (384 samples, 17.24%)</title><rect x="97.4" y="309" width="203.5" height="15.0" fill="rgb(207,11,2)" rx="2" ry="2" />
+<text  x="100.43" y="319.5" >task_scheduler::BlockingTh..</text>
+</g>
+<g >
+<title>unlink_chunk.isra.0 (2 samples, 0.09%)</title><rect x="1057.0" y="101" width="1.1" height="15.0" fill="rgb(248,198,47)" rx="2" ry="2" />
+<text  x="1060.00" y="111.5" ></text>
+</g>
+<g >
+<title>void std::deque&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem, std::allocator&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; &gt;::_M_push_back_aux&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; (11 samples, 0.49%)</title><rect x="1076.6" y="181" width="5.8" height="15.0" fill="rgb(206,6,1)" rx="2" ry="2" />
+<text  x="1079.61" y="191.5" ></text>
+</g>
+<g >
+<title>std::pair&lt;std::__detail::_Node_iterator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, false, false&gt;, bool&gt; std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::emplace&lt;int const&amp;, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; (199 samples, 8.94%)</title><rect x="857.2" y="213" width="105.5" height="15.0" fill="rgb(245,185,44)" rx="2" ry="2" />
+<text  x="860.25" y="223.5" >std::pair&lt;st..</text>
+</g>
+<g >
+<title>__condvar_load_g1_start_relaxed (9 samples, 0.40%)</title><rect x="680.3" y="293" width="4.7" height="15.0" fill="rgb(232,125,30)" rx="2" ry="2" />
+<text  x="683.27" y="303.5" ></text>
+</g>
+<g >
+<title>pthread_cond_signal@@GLIBC_2.3.2 (26 samples, 1.17%)</title><rect x="709.4" y="245" width="13.8" height="15.0" fill="rgb(254,229,54)" rx="2" ry="2" />
+<text  x="712.42" y="255.5" ></text>
+</g>
+<g >
+<title>__pthread_cond_wait_common (115 samples, 5.16%)</title><rect x="629.4" y="309" width="60.9" height="15.0" fill="rgb(210,24,5)" rx="2" ry="2" />
+<text  x="632.41" y="319.5" >__pthr..</text>
+</g>
+<g >
+<title>unlink_chunk.isra.0 (1 samples, 0.04%)</title><rect x="832.3" y="181" width="0.6" height="15.0" fill="rgb(248,198,47)" rx="2" ry="2" />
+<text  x="835.34" y="191.5" ></text>
+</g>
+<g >
+<title>unlink_chunk.isra.0 (1 samples, 0.04%)</title><rect x="289.8" y="165" width="0.5" height="15.0" fill="rgb(248,198,47)" rx="2" ry="2" />
+<text  x="292.77" y="175.5" ></text>
+</g>
+<g >
+<title>std::mutex::lock (115 samples, 5.16%)</title><rect x="962.7" y="197" width="60.9" height="15.0" fill="rgb(244,180,43)" rx="2" ry="2" />
+<text  x="965.69" y="207.5" >std::m..</text>
+</g>
+<g >
+<title>std::condition_variable::notify_all (1 samples, 0.04%)</title><rect x="64.6" y="357" width="0.5" height="15.0" fill="rgb(221,75,18)" rx="2" ry="2" />
+<text  x="67.58" y="367.5" ></text>
+</g>
+<g >
+<title>std::deque&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem, std::allocator&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; &gt;::size (397 samples, 17.83%)</title><rect x="90.5" y="341" width="210.4" height="15.0" fill="rgb(227,105,25)" rx="2" ry="2" />
+<text  x="93.54" y="351.5" >std::deque&lt;task_scheduler::..</text>
+</g>
+<g >
+<title>__condvar_load_g1_start_relaxed (2 samples, 0.09%)</title><rect x="1133.3" y="181" width="1.1" height="15.0" fill="rgb(232,125,30)" rx="2" ry="2" />
+<text  x="1136.30" y="191.5" ></text>
+</g>
+<g >
+<title>_dl_relocate_object_no_relro (1 samples, 0.04%)</title><rect x="694.6" y="293" width="0.5" height="15.0" fill="rgb(236,142,34)" rx="2" ry="2" />
+<text  x="697.58" y="303.5" ></text>
+</g>
+<g >
+<title>std::_Deque_iterator&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem, task_scheduler::BlockingThreadPoolScheduler::WorkItem&amp;, task_scheduler::BlockingThreadPoolScheduler::WorkItem*&gt;::_M_set_node (1 samples, 0.04%)</title><rect x="90.0" y="293" width="0.5" height="15.0" fill="rgb(205,3,0)" rx="2" ry="2" />
+<text  x="93.01" y="303.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Hashtable_base&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_key_equals (26 samples, 1.17%)</title><rect x="539.9" y="245" width="13.7" height="15.0" fill="rgb(221,77,18)" rx="2" ry="2" />
+<text  x="542.86" y="255.5" ></text>
+</g>
+<g >
+<title>std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;::_M_data (1 samples, 0.04%)</title><rect x="1188.9" y="165" width="0.6" height="15.0" fill="rgb(206,6,1)" rx="2" ry="2" />
+<text  x="1191.94" y="175.5" ></text>
+</g>
+<g >
+<title>_int_free_merge_chunk (17 samples, 0.76%)</title><rect x="823.3" y="181" width="9.0" height="15.0" fill="rgb(240,163,39)" rx="2" ry="2" />
+<text  x="826.34" y="191.5" ></text>
+</g>
+<g >
+<title>std::deque&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem, std::allocator&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; &gt;::push_back (34 samples, 1.53%)</title><rect x="1064.4" y="213" width="18.0" height="15.0" fill="rgb(241,167,40)" rx="2" ry="2" />
+<text  x="1067.42" y="223.5" ></text>
+</g>
+<g >
+<title>malloc (2 samples, 0.09%)</title><rect x="878.4" y="117" width="1.1" height="15.0" fill="rgb(230,119,28)" rx="2" ry="2" />
+<text  x="881.44" y="127.5" ></text>
+</g>
+<g >
+<title>std::deque&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem, std::allocator&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; &gt;::pop_front (18 samples, 0.81%)</title><rect x="81.0" y="341" width="9.5" height="15.0" fill="rgb(239,158,37)" rx="2" ry="2" />
+<text  x="84.00" y="351.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Hash_code_base&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::__detail::_Select1st, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, false&gt;::_M_bucket_index (25 samples, 1.12%)</title><rect x="507.5" y="261" width="13.3" height="15.0" fill="rgb(246,190,45)" rx="2" ry="2" />
+<text  x="510.54" y="271.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;int, std::allocator&lt;int&gt; &gt;::begin (1 samples, 0.04%)</title><rect x="273.9" y="293" width="0.5" height="15.0" fill="rgb(233,133,31)" rx="2" ry="2" />
+<text  x="276.87" y="303.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Hashtable_base&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_key_equals (7 samples, 0.31%)</title><rect x="268.6" y="197" width="3.7" height="15.0" fill="rgb(221,77,18)" rx="2" ry="2" />
+<text  x="271.57" y="207.5" ></text>
+</g>
+<g >
+<title>void std::__new_allocator&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt;::construct&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem, task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; (11 samples, 0.49%)</title><rect x="290.8" y="229" width="5.9" height="15.0" fill="rgb(206,6,1)" rx="2" ry="2" />
+<text  x="293.83" y="239.5" ></text>
+</g>
+<g >
+<title>__condvar_confirm_wakeup (1 samples, 0.04%)</title><rect x="662.3" y="293" width="0.5" height="15.0" fill="rgb(207,9,2)" rx="2" ry="2" />
+<text  x="665.26" y="303.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Mod_range_hashing::operator (11 samples, 0.49%)</title><rect x="1027.3" y="149" width="5.9" height="15.0" fill="rgb(230,116,27)" rx="2" ry="2" />
+<text  x="1030.33" y="159.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::find (4 samples, 0.18%)</title><rect x="298.8" y="245" width="2.1" height="15.0" fill="rgb(217,58,13)" rx="2" ry="2" />
+<text  x="301.77" y="255.5" ></text>
+</g>
+<g >
+<title>void std::_Destroy&lt;std::vector&lt;int, std::allocator&lt;int&gt; &gt;*, std::vector&lt;int, std::allocator&lt;int&gt; &gt; &gt; (94 samples, 4.22%)</title><rect x="784.1" y="229" width="49.8" height="15.0" fill="rgb(244,183,43)" rx="2" ry="2" />
+<text  x="787.13" y="239.5" >void ..</text>
+</g>
+<g >
+<title>std::_Vector_base&lt;int, std::allocator&lt;int&gt; &gt;::_M_allocate (61 samples, 2.74%)</title><rect x="751.8" y="117" width="32.3" height="15.0" fill="rgb(216,52,12)" rx="2" ry="2" />
+<text  x="754.81" y="127.5" >st..</text>
+</g>
+<g >
+<title>std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;::pair&lt;int const&amp;, task_scheduler::BlockingThreadPoolScheduler::BatchState, true&gt; (158 samples, 7.09%)</title><rect x="878.4" y="133" width="83.8" height="15.0" fill="rgb(231,123,29)" rx="2" ry="2" />
+<text  x="881.44" y="143.5" >std::pair..</text>
+</g>
+<g >
+<title>__condvar_release_lock (16 samples, 0.72%)</title><rect x="1122.2" y="197" width="8.5" height="15.0" fill="rgb(213,41,9)" rx="2" ry="2" />
+<text  x="1125.18" y="207.5" ></text>
+</g>
+<g >
+<title>futex_wait (3 samples, 0.13%)</title><rect x="660.7" y="277" width="1.6" height="15.0" fill="rgb(235,138,33)" rx="2" ry="2" />
+<text  x="663.67" y="287.5" ></text>
+</g>
+<g >
+<title>__atomic_wide_counter_load_relaxed (9 samples, 0.40%)</title><rect x="680.3" y="277" width="4.7" height="15.0" fill="rgb(235,141,33)" rx="2" ry="2" />
+<text  x="683.27" y="287.5" ></text>
+</g>
+<g >
+<title>__GI___lll_lock_wait (68 samples, 3.05%)</title><rect x="359.2" y="293" width="36.0" height="15.0" fill="rgb(226,96,23)" rx="2" ry="2" />
+<text  x="362.18" y="303.5" >__G..</text>
+</g>
+<g >
+<title>_int_free_chunk (88 samples, 3.95%)</title><rect x="786.2" y="197" width="46.7" height="15.0" fill="rgb(215,46,11)" rx="2" ry="2" />
+<text  x="789.25" y="207.5" >_int..</text>
+</g>
+<g >
+<title>std::_Vector_base&lt;int, std::allocator&lt;int&gt; &gt;::_Vector_impl_data::_M_copy_data (1 samples, 0.04%)</title><rect x="274.9" y="261" width="0.6" height="15.0" fill="rgb(206,6,1)" rx="2" ry="2" />
+<text  x="277.93" y="271.5" ></text>
+</g>
+<g >
+<title>unlink_chunk.isra.0 (18 samples, 0.81%)</title><rect x="950.0" y="69" width="9.5" height="15.0" fill="rgb(248,198,47)" rx="2" ry="2" />
+<text  x="952.97" y="79.5" ></text>
+</g>
+<g >
+<title>task_scheduler::(anonymous namespace)::validateTask (1 samples, 0.04%)</title><rect x="833.9" y="245" width="0.6" height="15.0" fill="rgb(228,107,25)" rx="2" ry="2" />
+<text  x="836.93" y="255.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;int, std::allocator&lt;int&gt; &gt;::_M_check_len (3 samples, 0.13%)</title><rect x="1058.1" y="197" width="1.6" height="15.0" fill="rgb(229,114,27)" rx="2" ry="2" />
+<text  x="1061.06" y="207.5" ></text>
+</g>
+<g >
+<title>std::condition_variable::wait (1 samples, 0.04%)</title><rect x="65.1" y="357" width="0.5" height="15.0" fill="rgb(229,114,27)" rx="2" ry="2" />
+<text  x="68.11" y="367.5" ></text>
+</g>
+<g >
+<title>operator (5 samples, 0.22%)</title><rect x="626.8" y="325" width="2.6" height="15.0" fill="rgb(254,228,54)" rx="2" ry="2" />
+<text  x="629.76" y="335.5" ></text>
+</g>
+<g >
+<title>task_scheduler::BlockingThreadPoolScheduler::submit (666 samples, 29.91%)</title><rect x="834.5" y="245" width="352.9" height="15.0" fill="rgb(243,178,42)" rx="2" ry="2" />
+<text  x="837.46" y="255.5" >task_scheduler::BlockingThreadPoolScheduler::su..</text>
+</g>
+<g >
+<title>executeOneRound (921 samples, 41.36%)</title><rect x="699.3" y="261" width="488.1" height="15.0" fill="rgb(253,224,53)" rx="2" ry="2" />
+<text  x="702.35" y="271.5" >executeOneRound</text>
+</g>
+<g >
+<title>std::unique_lock&lt;std::mutex&gt;::unique_lock (161 samples, 7.23%)</title><rect x="358.1" y="341" width="85.3" height="15.0" fill="rgb(229,114,27)" rx="2" ry="2" />
+<text  x="361.12" y="351.5" >std::uniqu..</text>
+</g>
+<g >
+<title>std::__new_allocator&lt;int&gt;::deallocate (28 samples, 1.26%)</title><rect x="275.5" y="229" width="14.8" height="15.0" fill="rgb(214,42,10)" rx="2" ry="2" />
+<text  x="278.46" y="239.5" ></text>
+</g>
+<g >
+<title>std::condition_variable::notify_one (1 samples, 0.04%)</title><rect x="749.2" y="245" width="0.5" height="15.0" fill="rgb(213,37,9)" rx="2" ry="2" />
+<text  x="752.16" y="255.5" ></text>
+</g>
+<g >
+<title>__atomic_wide_counter_load_relaxed (2 samples, 0.09%)</title><rect x="1133.3" y="165" width="1.1" height="15.0" fill="rgb(235,141,33)" rx="2" ry="2" />
+<text  x="1136.30" y="175.5" ></text>
+</g>
+<g >
+<title>_dl_start_final (1 samples, 0.04%)</title><rect x="694.6" y="373" width="0.5" height="15.0" fill="rgb(252,216,51)" rx="2" ry="2" />
+<text  x="697.58" y="383.5" ></text>
+</g>
+<g >
+<title>std::basic_ostream&lt;char, std::char_traits&lt;char&gt; &gt;&amp; std::operator&lt;&lt; &lt;std::char_traits&lt;char&gt; &gt; (1 samples, 0.04%)</title><rect x="1189.5" y="277" width="0.5" height="15.0" fill="rgb(235,139,33)" rx="2" ry="2" />
+<text  x="1192.47" y="287.5" ></text>
+</g>
+<g >
+<title>__GI___pthread_mutex_unlock_usercnt (86 samples, 3.86%)</title><rect x="461.4" y="261" width="45.6" height="15.0" fill="rgb(231,123,29)" rx="2" ry="2" />
+<text  x="464.44" y="271.5" >__GI..</text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_bucket_index (1 samples, 0.04%)</title><rect x="862.0" y="149" width="0.5" height="15.0" fill="rgb(239,156,37)" rx="2" ry="2" />
+<text  x="865.02" y="159.5" ></text>
+</g>
+<g >
+<title>std::deque&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem, std::allocator&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; &gt;::_M_reallocate_map (1 samples, 0.04%)</title><rect x="296.7" y="229" width="0.5" height="15.0" fill="rgb(251,211,50)" rx="2" ry="2" />
+<text  x="299.65" y="239.5" ></text>
+</g>
+<g >
+<title>wait&lt;task_scheduler::BlockingThreadPoolScheduler::workerLoop (127 samples, 5.70%)</title><rect x="623.0" y="341" width="67.3" height="15.0" fill="rgb(245,187,44)" rx="2" ry="2" />
+<text  x="626.05" y="351.5" >wait&lt;ta..</text>
+</g>
+<g >
+<title>std::vector&lt;int, std::allocator&lt;int&gt; &gt;* std::__uninitialized_copy_a&lt;__gnu_cxx::__normal_iterator&lt;std::vector&lt;int, std::allocator&lt;int&gt; &gt; const*, std::vector&lt;std::vector&lt;int, std::allocator&lt;int&gt; &gt;, std::allocator&lt;std::vector&lt;int, std::allocator&lt;int&gt; &gt; &gt; &gt; &gt;, __gnu_cxx::__normal_iterator&lt;std::vector&lt;int, std::allocator&lt;int&gt; &gt; const*, std::vector&lt;std::vector&lt;int, std::allocator&lt;int&gt; &gt;, std::allocator&lt;std::vector&lt;int, std::allocator&lt;int&gt; &gt; &gt; &gt; &gt;, std::vector&lt;int, std::allocator&lt;int&gt; &gt;*, std::vector&lt;int, std::allocator&lt;int&gt; &gt; &gt; (64 samples, 2.87%)</title><rect x="750.2" y="229" width="33.9" height="15.0" fill="rgb(230,116,27)" rx="2" ry="2" />
+<text  x="753.22" y="239.5" >st..</text>
+</g>
+<g >
+<title>_int_free_create_chunk (72 samples, 3.23%)</title><rect x="195.5" y="229" width="38.1" height="15.0" fill="rgb(244,182,43)" rx="2" ry="2" />
+<text  x="198.45" y="239.5" >_in..</text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_find_before_node (4 samples, 0.18%)</title><rect x="251.1" y="261" width="2.1" height="15.0" fill="rgb(239,156,37)" rx="2" ry="2" />
+<text  x="254.09" y="271.5" ></text>
+</g>
+<g >
+<title>resolve_map (1 samples, 0.04%)</title><rect x="694.6" y="245" width="0.5" height="15.0" fill="rgb(234,135,32)" rx="2" ry="2" />
+<text  x="697.58" y="255.5" ></text>
+</g>
+<g >
+<title>operator delete (1 samples, 0.04%)</title><rect x="1187.4" y="261" width="0.5" height="15.0" fill="rgb(247,196,46)" rx="2" ry="2" />
+<text  x="1190.35" y="271.5" ></text>
+</g>
+<g >
+<title>cfree@GLIBC_2.2.5 (4 samples, 0.18%)</title><rect x="95.3" y="309" width="2.1" height="15.0" fill="rgb(233,131,31)" rx="2" ry="2" />
+<text  x="98.31" y="319.5" ></text>
+</g>
+<g >
+<title>pthread_mutex_lock@@GLIBC_2.2.5 (64 samples, 2.87%)</title><rect x="989.7" y="181" width="33.9" height="15.0" fill="rgb(244,179,42)" rx="2" ry="2" />
+<text  x="992.71" y="191.5" >pt..</text>
+</g>
+<g >
+<title>all (2,227 samples, 100%)</title><rect x="10.0" y="437" width="1180.0" height="15.0" fill="rgb(213,39,9)" rx="2" ry="2" />
+<text  x="13.00" y="447.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Hashtable_base&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_key_equals (9 samples, 0.40%)</title><rect x="1045.3" y="149" width="4.8" height="15.0" fill="rgb(221,77,18)" rx="2" ry="2" />
+<text  x="1048.35" y="159.5" ></text>
+</g>
+<g >
+<title>void std::allocator_traits&lt;std::allocator&lt;std::__detail::_Hash_node&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, false&gt; &gt; &gt;::destroy&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt; (2 samples, 0.09%)</title><rect x="248.4" y="245" width="1.1" height="15.0" fill="rgb(234,135,32)" rx="2" ry="2" />
+<text  x="251.44" y="255.5" ></text>
+</g>
+<g >
+<title>operator new (1 samples, 0.04%)</title><rect x="1187.9" y="261" width="0.5" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="1190.88" y="271.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::find (39 samples, 1.75%)</title><rect x="253.2" y="261" width="20.7" height="15.0" fill="rgb(217,58,13)" rx="2" ry="2" />
+<text  x="256.21" y="271.5" ></text>
+</g>
+<g >
+<title>malloc (2 samples, 0.09%)</title><rect x="1051.7" y="149" width="1.1" height="15.0" fill="rgb(230,119,28)" rx="2" ry="2" />
+<text  x="1054.71" y="159.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_find_before_node (1 samples, 0.04%)</title><rect x="300.4" y="213" width="0.5" height="15.0" fill="rgb(239,156,37)" rx="2" ry="2" />
+<text  x="303.36" y="223.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Hash_code_base&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::__detail::_Select1st, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, false&gt;::_M_bucket_index (11 samples, 0.49%)</title><rect x="1027.3" y="165" width="5.9" height="15.0" fill="rgb(246,190,45)" rx="2" ry="2" />
+<text  x="1030.33" y="175.5" ></text>
+</g>
+<g >
+<title>lll_mutex_unlock_optimized (70 samples, 3.14%)</title><rect x="586.0" y="293" width="37.0" height="15.0" fill="rgb(243,177,42)" rx="2" ry="2" />
+<text  x="588.96" y="303.5" >lll..</text>
+</g>
+<g >
+<title>std::vector&lt;int, std::allocator&lt;int&gt; &gt;::swap (1 samples, 0.04%)</title><rect x="274.9" y="293" width="0.6" height="15.0" fill="rgb(211,32,7)" rx="2" ry="2" />
+<text  x="277.93" y="303.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_find_before_node (23 samples, 1.03%)</title><rect x="260.1" y="229" width="12.2" height="15.0" fill="rgb(239,156,37)" rx="2" ry="2" />
+<text  x="263.09" y="239.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Hashtable_base&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_equals (1 samples, 0.04%)</title><rect x="300.4" y="197" width="0.5" height="15.0" fill="rgb(210,27,6)" rx="2" ry="2" />
+<text  x="303.36" y="207.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Map_base&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt;, true&gt;::at (4 samples, 0.18%)</title><rect x="298.8" y="261" width="2.1" height="15.0" fill="rgb(229,112,26)" rx="2" ry="2" />
+<text  x="301.77" y="271.5" ></text>
+</g>
+<g >
+<title>_int_malloc (6 samples, 0.27%)</title><rect x="1054.9" y="117" width="3.2" height="15.0" fill="rgb(215,47,11)" rx="2" ry="2" />
+<text  x="1057.89" y="127.5" ></text>
+</g>
+<g >
+<title>__GI___lll_lock_wake (12 samples, 0.54%)</title><rect x="663.3" y="277" width="6.4" height="15.0" fill="rgb(210,23,5)" rx="2" ry="2" />
+<text  x="666.32" y="287.5" ></text>
+</g>
+<g >
+<title>arena_for_chunk (1 samples, 0.04%)</title><rect x="112.8" y="277" width="0.5" height="15.0" fill="rgb(252,216,51)" rx="2" ry="2" />
+<text  x="115.79" y="287.5" ></text>
+</g>
+<g >
+<title>__memmove_avx512_unaligned_erms (2 samples, 0.09%)</title><rect x="695.1" y="261" width="1.1" height="15.0" fill="rgb(223,84,20)" rx="2" ry="2" />
+<text  x="698.11" y="271.5" ></text>
+</g>
+<g >
+<title>_int_free_chunk (28 samples, 1.26%)</title><rect x="275.5" y="213" width="14.8" height="15.0" fill="rgb(215,46,11)" rx="2" ry="2" />
+<text  x="278.46" y="223.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Mod_range_hashing::operator (14 samples, 0.63%)</title><rect x="867.8" y="133" width="7.5" height="15.0" fill="rgb(230,116,27)" rx="2" ry="2" />
+<text  x="870.84" y="143.5" ></text>
+</g>
+<g >
+<title>nlohmann::json_abi_v3_12_0::detail::lexer&lt;nlohmann::json_abi_v3_12_0::basic_json&lt;std::map, std::vector, std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;, bool, long, unsigned long, double, std::allocator, nlohmann::json_abi_v3_12_0::adl_serializer, std::vector&lt;unsigned char, std::allocator&lt;unsigned char&gt; &gt;, void&gt;, nlohmann::json_abi_v3_12_0::detail::input_stream_adapter, false&gt;::scan_expecting (1 samples, 0.04%)</title><rect x="1188.9" y="69" width="0.6" height="15.0" fill="rgb(208,16,4)" rx="2" ry="2" />
+<text  x="1191.94" y="79.5" ></text>
+</g>
+<g >
+<title>cfree@GLIBC_2.2.5 (6 samples, 0.27%)</title><rect x="696.2" y="261" width="3.1" height="15.0" fill="rgb(233,131,31)" rx="2" ry="2" />
+<text  x="699.17" y="271.5" ></text>
+</g>
+<g >
+<title>std::deque&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem, std::allocator&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; &gt;::pop_front (15 samples, 0.67%)</title><rect x="82.6" y="325" width="7.9" height="15.0" fill="rgb(239,158,37)" rx="2" ry="2" />
+<text  x="85.59" y="335.5" ></text>
+</g>
+<g >
+<title>__GI___pthread_mutex_unlock_usercnt (78 samples, 3.50%)</title><rect x="581.7" y="309" width="41.3" height="15.0" fill="rgb(231,123,29)" rx="2" ry="2" />
+<text  x="584.72" y="319.5" >__G..</text>
+</g>
+<g >
+<title>futex_wake (1 samples, 0.04%)</title><rect x="580.1" y="309" width="0.6" height="15.0" fill="rgb(219,65,15)" rx="2" ry="2" />
+<text  x="583.13" y="319.5" ></text>
+</g>
+<g >
+<title>__futex_abstimed_wait_common (7 samples, 0.31%)</title><rect x="655.4" y="277" width="3.7" height="15.0" fill="rgb(205,0,0)" rx="2" ry="2" />
+<text  x="658.37" y="287.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_locate (39 samples, 1.75%)</title><rect x="253.2" y="245" width="20.7" height="15.0" fill="rgb(253,225,53)" rx="2" ry="2" />
+<text  x="256.21" y="255.5" ></text>
+</g>
+<g >
+<title>__gnu_cxx::__normal_iterator&lt;int*, std::vector&lt;int, std::allocator&lt;int&gt; &gt; &gt;::__normal_iterator (1 samples, 0.04%)</title><rect x="274.4" y="277" width="0.5" height="15.0" fill="rgb(207,11,2)" rx="2" ry="2" />
+<text  x="277.40" y="287.5" ></text>
+</g>
+<g >
+<title>pthread_cond_signal@@GLIBC_2.3.2 (5 samples, 0.22%)</title><rect x="578.0" y="325" width="2.7" height="15.0" fill="rgb(254,229,54)" rx="2" ry="2" />
+<text  x="581.01" y="335.5" ></text>
+</g>
+<g >
+<title>void std::_Construct&lt;int&gt; (1 samples, 0.04%)</title><rect x="749.7" y="149" width="0.5" height="15.0" fill="rgb(241,169,40)" rx="2" ry="2" />
+<text  x="752.69" y="159.5" ></text>
+</g>
+<g >
+<title>task_scheduler::BlockingThreadPoolScheduler::BatchState::BatchState (4 samples, 0.18%)</title><rect x="960.0" y="117" width="2.2" height="15.0" fill="rgb(252,219,52)" rx="2" ry="2" />
+<text  x="963.04" y="127.5" ></text>
+</g>
+<g >
+<title>std::deque&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem, std::allocator&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; &gt;::_M_pop_front_aux (15 samples, 0.67%)</title><rect x="82.6" y="309" width="7.9" height="15.0" fill="rgb(243,176,42)" rx="2" ry="2" />
+<text  x="85.59" y="319.5" ></text>
+</g>
+<g >
+<title>_int_malloc (13 samples, 0.58%)</title><rect x="777.2" y="37" width="6.9" height="15.0" fill="rgb(215,47,11)" rx="2" ry="2" />
+<text  x="780.24" y="47.5" ></text>
+</g>
+<g >
+<title>int* std::__uninitialized_default_n_1&lt;true&gt;::__uninit_default_n&lt;int*, unsigned long&gt; (1 samples, 0.04%)</title><rect x="749.7" y="165" width="0.5" height="15.0" fill="rgb(212,35,8)" rx="2" ry="2" />
+<text  x="752.69" y="175.5" ></text>
+</g>
+<g >
+<title>std::chrono::_V2::steady_clock::now (1 samples, 0.04%)</title><rect x="1188.4" y="261" width="0.5" height="15.0" fill="rgb(249,203,48)" rx="2" ry="2" />
+<text  x="1191.41" y="271.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;int, std::allocator&lt;int&gt; &gt;::end (1 samples, 0.04%)</title><rect x="1050.6" y="229" width="0.6" height="15.0" fill="rgb(214,44,10)" rx="2" ry="2" />
+<text  x="1053.65" y="239.5" ></text>
+</g>
+<g >
+<title>task_scheduler::BlockingThreadPoolScheduler::notifyWorkers (131 samples, 5.88%)</title><rect x="553.6" y="341" width="69.4" height="15.0" fill="rgb(222,82,19)" rx="2" ry="2" />
+<text  x="556.64" y="351.5" >task_sc..</text>
+</g>
+<g >
+<title>task_scheduler::BlockingThreadPoolScheduler::WorkItem&amp; std::deque&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem, std::allocator&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; &gt;::emplace_back&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; (13 samples, 0.58%)</title><rect x="290.3" y="261" width="6.9" height="15.0" fill="rgb(217,59,14)" rx="2" ry="2" />
+<text  x="293.30" y="271.5" ></text>
+</g>
+<g >
+<title>std::unordered_map&lt;int, task_scheduler::BlockingThreadPoolScheduler::BatchState, std::hash&lt;int&gt;, std::equal_to&lt;int&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt; &gt;::find (51 samples, 2.29%)</title><rect x="1023.6" y="229" width="27.0" height="15.0" fill="rgb(237,149,35)" rx="2" ry="2" />
+<text  x="1026.62" y="239.5" >s..</text>
+</g>
+<g >
+<title>task_scheduler::BlockingThreadPoolScheduler::WorkItem** std::__copy_move_a&lt;false, task_scheduler::BlockingThreadPoolScheduler::WorkItem**, task_scheduler::BlockingThreadPoolScheduler::WorkItem**&gt; (1 samples, 0.04%)</title><rect x="296.7" y="197" width="0.5" height="15.0" fill="rgb(242,171,41)" rx="2" ry="2" />
+<text  x="299.65" y="207.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;int, std::allocator&lt;int&gt; &gt;* std::__do_uninit_copy&lt;__gnu_cxx::__normal_iterator&lt;std::vector&lt;int, std::allocator&lt;int&gt; &gt; const*, std::vector&lt;std::vector&lt;int, std::allocator&lt;int&gt; &gt;, std::allocator&lt;std::vector&lt;int, std::allocator&lt;int&gt; &gt; &gt; &gt; &gt;, __gnu_cxx::__normal_iterator&lt;std::vector&lt;int, std::allocator&lt;int&gt; &gt; const*, std::vector&lt;std::vector&lt;int, std::allocator&lt;int&gt; &gt;, std::allocator&lt;std::vector&lt;int, std::allocator&lt;int&gt; &gt; &gt; &gt; &gt;, std::vector&lt;int, std::allocator&lt;int&gt; &gt;*&gt; (64 samples, 2.87%)</title><rect x="750.2" y="197" width="33.9" height="15.0" fill="rgb(249,204,48)" rx="2" ry="2" />
+<text  x="753.22" y="207.5" >st..</text>
+</g>
+<g >
+<title>__gthread_mutex_lock (1 samples, 0.04%)</title><rect x="324.2" y="309" width="0.5" height="15.0" fill="rgb(228,107,25)" rx="2" ry="2" />
+<text  x="327.21" y="319.5" ></text>
+</g>
+<g >
+<title>checked_request2size (1 samples, 0.04%)</title><rect x="879.0" y="101" width="0.5" height="15.0" fill="rgb(252,219,52)" rx="2" ry="2" />
+<text  x="881.97" y="111.5" ></text>
+</g>
+<g >
+<title>std::unordered_map&lt;int, task_scheduler::BlockingThreadPoolScheduler::BatchState, std::hash&lt;int&gt;, std::equal_to&lt;int&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt; &gt;::at (39 samples, 1.75%)</title><rect x="253.2" y="293" width="20.7" height="15.0" fill="rgb(205,1,0)" rx="2" ry="2" />
+<text  x="256.21" y="303.5" ></text>
+</g>
+<g >
+<title>_int_free_chunk (14 samples, 0.63%)</title><rect x="82.6" y="293" width="7.4" height="15.0" fill="rgb(215,46,11)" rx="2" ry="2" />
+<text  x="85.59" y="303.5" ></text>
+</g>
+<g >
+<title>std::hash&lt;int&gt;::operator (3 samples, 0.13%)</title><rect x="272.3" y="213" width="1.6" height="15.0" fill="rgb(228,107,25)" rx="2" ry="2" />
+<text  x="275.28" y="223.5" ></text>
+</g>
+<g >
+<title>__libc_start_main@@GLIBC_2.34 (934 samples, 41.94%)</title><rect x="695.1" y="389" width="494.9" height="15.0" fill="rgb(229,113,27)" rx="2" ry="2" />
+<text  x="698.11" y="399.5" >__libc_start_main@@GLIBC_2.34</text>
+</g>
+<g >
+<title>std::_Vector_base&lt;int, std::allocator&lt;int&gt; &gt;::_M_create_storage (63 samples, 2.83%)</title><rect x="750.7" y="133" width="33.4" height="15.0" fill="rgb(212,35,8)" rx="2" ry="2" />
+<text  x="753.75" y="143.5" >st..</text>
+</g>
+<g >
+<title>std::vector&lt;int, std::allocator&lt;int&gt; &gt;::~vector (2 samples, 0.09%)</title><rect x="248.4" y="181" width="1.1" height="15.0" fill="rgb(252,219,52)" rx="2" ry="2" />
+<text  x="251.44" y="191.5" ></text>
+</g>
+<g >
+<title>__condvar_fetch_xor_wseq_release (3 samples, 0.13%)</title><rect x="1131.7" y="181" width="1.6" height="15.0" fill="rgb(237,148,35)" rx="2" ry="2" />
+<text  x="1134.72" y="191.5" ></text>
+</g>
+<g >
+<title>std::unique_lock&lt;std::mutex&gt;::lock (115 samples, 5.16%)</title><rect x="962.7" y="213" width="60.9" height="15.0" fill="rgb(226,99,23)" rx="2" ry="2" />
+<text  x="965.69" y="223.5" >std::u..</text>
+</g>
+<g >
+<title>__libc_malloc2 (150 samples, 6.74%)</title><rect x="880.6" y="101" width="79.4" height="15.0" fill="rgb(218,61,14)" rx="2" ry="2" />
+<text  x="883.56" y="111.5" >__libc_ma..</text>
+</g>
+<g >
+<title>std::_Vector_base&lt;int, std::allocator&lt;int&gt; &gt;::_Vector_impl_data::_M_swap_data (1 samples, 0.04%)</title><rect x="274.9" y="277" width="0.6" height="15.0" fill="rgb(206,6,1)" rx="2" ry="2" />
+<text  x="277.93" y="287.5" ></text>
+</g>
+<g >
+<title>pthread_mutex_lock@@GLIBC_2.2.5 (89 samples, 4.00%)</title><rect x="396.3" y="293" width="47.1" height="15.0" fill="rgb(244,179,42)" rx="2" ry="2" />
+<text  x="399.27" y="303.5" >pthr..</text>
+</g>
+<g >
+<title>std::_Vector_base&lt;int, std::allocator&lt;int&gt; &gt;::_Vector_impl_data::_Vector_impl_data (3 samples, 0.13%)</title><rect x="1062.3" y="165" width="1.6" height="15.0" fill="rgb(211,30,7)" rx="2" ry="2" />
+<text  x="1065.30" y="175.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;int, std::allocator&lt;int&gt; &gt;::push_back (16 samples, 0.72%)</title><rect x="1051.2" y="229" width="8.5" height="15.0" fill="rgb(225,94,22)" rx="2" ry="2" />
+<text  x="1054.18" y="239.5" ></text>
+</g>
+<g >
+<title>tcache_put (1 samples, 0.04%)</title><rect x="949.4" y="69" width="0.6" height="15.0" fill="rgb(241,169,40)" rx="2" ry="2" />
+<text  x="952.44" y="79.5" ></text>
+</g>
+<g >
+<title>std::unordered_map&lt;int, task_scheduler::BlockingThreadPoolScheduler::BatchState, std::hash&lt;int&gt;, std::equal_to&lt;int&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt; &gt;::at (88 samples, 3.95%)</title><rect x="507.0" y="341" width="46.6" height="15.0" fill="rgb(205,1,0)" rx="2" ry="2" />
+<text  x="510.01" y="351.5" >std:..</text>
+</g>
+<g >
+<title>unlink_chunk.isra.0 (14 samples, 0.63%)</title><rect x="226.2" y="213" width="7.4" height="15.0" fill="rgb(248,198,47)" rx="2" ry="2" />
+<text  x="229.18" y="223.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_locate (87 samples, 3.91%)</title><rect x="507.5" y="293" width="46.1" height="15.0" fill="rgb(253,225,53)" rx="2" ry="2" />
+<text  x="510.54" y="303.5" >std:..</text>
+</g>
+<g >
+<title>__GI___lll_lock_wait (6 samples, 0.27%)</title><rect x="659.1" y="293" width="3.2" height="15.0" fill="rgb(226,96,23)" rx="2" ry="2" />
+<text  x="662.08" y="303.5" ></text>
+</g>
+<g >
+<title>std::unordered_map&lt;int, task_scheduler::BlockingThreadPoolScheduler::BatchState, std::hash&lt;int&gt;, std::equal_to&lt;int&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt; &gt;::at (4 samples, 0.18%)</title><rect x="298.8" y="277" width="2.1" height="15.0" fill="rgb(205,1,0)" rx="2" ry="2" />
+<text  x="301.77" y="287.5" ></text>
+</g>
+<g >
+<title>std::_Vector_base&lt;int, std::allocator&lt;int&gt; &gt;::_Vector_base (63 samples, 2.83%)</title><rect x="750.7" y="149" width="33.4" height="15.0" fill="rgb(215,47,11)" rx="2" ry="2" />
+<text  x="753.75" y="159.5" >st..</text>
+</g>
+<g >
+<title>std::__detail::_Hashtable_base&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_key_equals (1 samples, 0.04%)</title><rect x="300.4" y="181" width="0.5" height="15.0" fill="rgb(221,77,18)" rx="2" ry="2" />
+<text  x="303.36" y="191.5" ></text>
+</g>
+<g >
+<title>void std::allocator_traits&lt;std::allocator&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; &gt;::construct&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem, task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; (11 samples, 0.49%)</title><rect x="290.8" y="245" width="5.9" height="15.0" fill="rgb(242,171,41)" rx="2" ry="2" />
+<text  x="293.83" y="255.5" ></text>
+</g>
+<g >
+<title>std::unique_lock&lt;std::mutex&gt;::~unique_lock (120 samples, 5.39%)</title><rect x="443.4" y="341" width="63.6" height="15.0" fill="rgb(216,50,12)" rx="2" ry="2" />
+<text  x="446.43" y="351.5" >std::u..</text>
+</g>
+<g >
+<title>std::__detail::_Hashtable_base&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_equals (26 samples, 1.17%)</title><rect x="539.9" y="261" width="13.7" height="15.0" fill="rgb(210,27,6)" rx="2" ry="2" />
+<text  x="542.86" y="271.5" ></text>
+</g>
+<g >
+<title>_dl_relocate_object (1 samples, 0.04%)</title><rect x="694.6" y="325" width="0.5" height="15.0" fill="rgb(231,120,28)" rx="2" ry="2" />
+<text  x="697.58" y="335.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_remove_bucket_begin (10 samples, 0.45%)</title><rect x="243.1" y="261" width="5.3" height="15.0" fill="rgb(223,84,20)" rx="2" ry="2" />
+<text  x="246.14" y="271.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_remove_bucket_begin (7 samples, 0.31%)</title><rect x="244.7" y="245" width="3.7" height="15.0" fill="rgb(223,84,20)" rx="2" ry="2" />
+<text  x="247.73" y="255.5" ></text>
+</g>
+<g >
+<title>std::deque&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem, std::allocator&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; &gt;::size (3 samples, 0.13%)</title><rect x="855.7" y="229" width="1.5" height="15.0" fill="rgb(227,105,25)" rx="2" ry="2" />
+<text  x="858.66" y="239.5" ></text>
+</g>
+<g >
+<title>unlink_chunk.isra.0 (1 samples, 0.04%)</title><rect x="959.5" y="85" width="0.5" height="15.0" fill="rgb(248,198,47)" rx="2" ry="2" />
+<text  x="962.51" y="95.5" ></text>
+</g>
+<g >
+<title>futex_wake (15 samples, 0.67%)</title><rect x="1138.6" y="197" width="8.0" height="15.0" fill="rgb(219,65,15)" rx="2" ry="2" />
+<text  x="1141.60" y="207.5" ></text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.35] (1,291 samples, 57.97%)</title><rect x="10.0" y="373" width="684.1" height="15.0" fill="rgb(253,222,53)" rx="2" ry="2" />
+<text  x="13.00" y="383.5" >[libstdc++.so.6.0.35]</text>
+</g>
+<g >
+<title>lll_mutex_unlock_optimized (18 samples, 0.81%)</title><rect x="670.7" y="261" width="9.6" height="15.0" fill="rgb(243,177,42)" rx="2" ry="2" />
+<text  x="673.74" y="271.5" ></text>
+</g>
+<g >
+<title>_pthread_cleanup_push@@GLIBC_2.34 (2 samples, 0.09%)</title><rect x="625.7" y="325" width="1.1" height="15.0" fill="rgb(209,21,5)" rx="2" ry="2" />
+<text  x="628.70" y="335.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;int, std::allocator&lt;int&gt; &gt;::vector (63 samples, 2.83%)</title><rect x="750.7" y="165" width="33.4" height="15.0" fill="rgb(216,53,12)" rx="2" ry="2" />
+<text  x="753.75" y="175.5" >st..</text>
+</g>
+<g >
+<title>_int_free_merge_chunk (8 samples, 0.36%)</title><rect x="286.1" y="197" width="4.2" height="15.0" fill="rgb(240,163,39)" rx="2" ry="2" />
+<text  x="289.06" y="207.5" ></text>
+</g>
+<g >
+<title>operator new (9 samples, 0.40%)</title><rect x="1077.1" y="165" width="4.8" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="1080.14" y="175.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::find (51 samples, 2.29%)</title><rect x="1023.6" y="213" width="27.0" height="15.0" fill="rgb(217,58,13)" rx="2" ry="2" />
+<text  x="1026.62" y="223.5" >s..</text>
+</g>
+<g >
+<title>task_scheduler::BlockingThreadPoolScheduler::enqueueBatch (20 samples, 0.90%)</title><rect x="290.3" y="293" width="10.6" height="15.0" fill="rgb(234,133,31)" rx="2" ry="2" />
+<text  x="293.30" y="303.5" ></text>
+</g>
+<g >
+<title>__libc_malloc2 (9 samples, 0.40%)</title><rect x="1077.1" y="149" width="4.8" height="15.0" fill="rgb(218,61,14)" rx="2" ry="2" />
+<text  x="1080.14" y="159.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;int, std::allocator&lt;int&gt; &gt;::_M_default_initialize (1 samples, 0.04%)</title><rect x="749.7" y="229" width="0.5" height="15.0" fill="rgb(210,25,6)" rx="2" ry="2" />
+<text  x="752.69" y="239.5" ></text>
+</g>
+<g >
+<title>dl_main (1 samples, 0.04%)</title><rect x="694.6" y="341" width="0.5" height="15.0" fill="rgb(236,145,34)" rx="2" ry="2" />
+<text  x="697.58" y="351.5" ></text>
+</g>
+<g >
+<title>task_scheduler::(anonymous namespace)::validateTask (5 samples, 0.22%)</title><rect x="1059.7" y="229" width="2.6" height="15.0" fill="rgb(228,107,25)" rx="2" ry="2" />
+<text  x="1062.65" y="239.5" ></text>
+</g>
+<g >
+<title>std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;::~pair (2 samples, 0.09%)</title><rect x="248.4" y="213" width="1.1" height="15.0" fill="rgb(215,49,11)" rx="2" ry="2" />
+<text  x="251.44" y="223.5" ></text>
+</g>
+<g >
+<title>__libc_malloc2 (1 samples, 0.04%)</title><rect x="749.7" y="117" width="0.5" height="15.0" fill="rgb(218,61,14)" rx="2" ry="2" />
+<text  x="752.69" y="127.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Hash_code_base&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::__detail::_Select1st, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, false&gt;::_M_bucket_index (14 samples, 0.63%)</title><rect x="867.8" y="149" width="7.5" height="15.0" fill="rgb(246,190,45)" rx="2" ry="2" />
+<text  x="870.84" y="159.5" ></text>
+</g>
+<g >
+<title>Arg::~Arg (934 samples, 41.94%)</title><rect x="695.1" y="325" width="494.9" height="15.0" fill="rgb(206,8,2)" rx="2" ry="2" />
+<text  x="698.11" y="335.5" >Arg::~Arg</text>
+</g>
+<g >
+<title>task_scheduler::BlockingThreadPoolScheduler::WorkItem** std::__copy_move_a1&lt;false, task_scheduler::BlockingThreadPoolScheduler::WorkItem**, task_scheduler::BlockingThreadPoolScheduler::WorkItem**&gt; (1 samples, 0.04%)</title><rect x="296.7" y="181" width="0.5" height="15.0" fill="rgb(225,95,22)" rx="2" ry="2" />
+<text  x="299.65" y="191.5" ></text>
+</g>
+<g >
+<title>operator new (1 samples, 0.04%)</title><rect x="749.7" y="133" width="0.5" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="752.69" y="143.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;std::vector&lt;int, std::allocator&lt;int&gt; &gt;, std::allocator&lt;std::vector&lt;int, std::allocator&lt;int&gt; &gt; &gt; &gt;::~vector (94 samples, 4.22%)</title><rect x="784.1" y="245" width="49.8" height="15.0" fill="rgb(241,167,40)" rx="2" ry="2" />
+<text  x="787.13" y="255.5" >std::..</text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_find_before_node (3 samples, 0.13%)</title><rect x="875.3" y="165" width="1.6" height="15.0" fill="rgb(239,156,37)" rx="2" ry="2" />
+<text  x="878.26" y="175.5" ></text>
+</g>
+<g >
+<title>nlohmann::json_abi_v3_12_0::detail::lexer&lt;nlohmann::json_abi_v3_12_0::basic_json&lt;std::map, std::vector, std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;, bool, long, unsigned long, double, std::allocator, nlohmann::json_abi_v3_12_0::adl_serializer, std::vector&lt;unsigned char, std::allocator&lt;unsigned char&gt; &gt;, void&gt;, nlohmann::json_abi_v3_12_0::detail::input_stream_adapter, false&gt;::~lexer (1 samples, 0.04%)</title><rect x="1188.9" y="229" width="0.6" height="15.0" fill="rgb(210,25,6)" rx="2" ry="2" />
+<text  x="1191.94" y="239.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_bucket_index (14 samples, 0.63%)</title><rect x="867.8" y="165" width="7.5" height="15.0" fill="rgb(239,156,37)" rx="2" ry="2" />
+<text  x="870.84" y="175.5" ></text>
+</g>
+<g >
+<title>__gthread_mutex_lock (2 samples, 0.09%)</title><rect x="395.2" y="293" width="1.1" height="15.0" fill="rgb(228,107,25)" rx="2" ry="2" />
+<text  x="398.21" y="303.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Hash_code_base&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::__detail::_Select1st, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, false&gt;::_M_bucket_index (3 samples, 0.13%)</title><rect x="258.5" y="213" width="1.6" height="15.0" fill="rgb(246,190,45)" rx="2" ry="2" />
+<text  x="261.50" y="223.5" ></text>
+</g>
+<g >
+<title>std::pair&lt;std::__detail::_Node_iterator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, false, false&gt;, bool&gt; std::unordered_map&lt;int, task_scheduler::BlockingThreadPoolScheduler::BatchState, std::hash&lt;int&gt;, std::equal_to&lt;int&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt; &gt;::emplace&lt;int const&amp;, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; (199 samples, 8.94%)</title><rect x="857.2" y="229" width="105.5" height="15.0" fill="rgb(215,46,11)" rx="2" ry="2" />
+<text  x="860.25" y="239.5" >std::pair&lt;st..</text>
+</g>
+<g >
+<title>__gthread_mutex_unlock (1 samples, 0.04%)</title><rect x="357.6" y="309" width="0.5" height="15.0" fill="rgb(212,32,7)" rx="2" ry="2" />
+<text  x="360.59" y="319.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::erase (260 samples, 11.67%)</title><rect x="115.4" y="293" width="137.8" height="15.0" fill="rgb(250,209,50)" rx="2" ry="2" />
+<text  x="118.44" y="303.5" >std::_Hashtable&lt;i..</text>
+</g>
+<g >
+<title>std::allocator_traits&lt;std::allocator&lt;int&gt; &gt;::allocate (61 samples, 2.74%)</title><rect x="751.8" y="101" width="32.3" height="15.0" fill="rgb(248,200,47)" rx="2" ry="2" />
+<text  x="754.81" y="111.5" >st..</text>
+</g>
+<g >
+<title>__syscall_cancel_arch_start (2 samples, 0.09%)</title><rect x="658.0" y="261" width="1.1" height="15.0" fill="rgb(220,72,17)" rx="2" ry="2" />
+<text  x="661.02" y="271.5" ></text>
+</g>
+<g >
+<title>std::hash&lt;int&gt;::operator (1 samples, 0.04%)</title><rect x="1050.1" y="165" width="0.5" height="15.0" fill="rgb(228,107,25)" rx="2" ry="2" />
+<text  x="1053.12" y="175.5" ></text>
+</g>
+<g >
+<title>pthread_mutex_unlock@@GLIBC_2.2.5 (90 samples, 4.04%)</title><rect x="459.3" y="277" width="47.7" height="15.0" fill="rgb(227,104,24)" rx="2" ry="2" />
+<text  x="462.32" y="287.5" >pthr..</text>
+</g>
+<g >
+<title>std::__detail::_Map_base&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt;, true&gt;::at (39 samples, 1.75%)</title><rect x="253.2" y="277" width="20.7" height="15.0" fill="rgb(229,112,26)" rx="2" ry="2" />
+<text  x="256.21" y="287.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Hashtable_base&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_key_equals (2 samples, 0.09%)</title><rect x="1087.2" y="117" width="1.1" height="15.0" fill="rgb(221,77,18)" rx="2" ry="2" />
+<text  x="1090.21" y="127.5" ></text>
+</g>
+<g >
+<title>_int_free_create_chunk (7 samples, 0.31%)</title><rect x="286.6" y="181" width="3.7" height="15.0" fill="rgb(244,182,43)" rx="2" ry="2" />
+<text  x="289.59" y="191.5" ></text>
+</g>
+<g >
+<title>_int_free_merge_chunk (1 samples, 0.04%)</title><rect x="236.3" y="261" width="0.5" height="15.0" fill="rgb(240,163,39)" rx="2" ry="2" />
+<text  x="239.25" y="271.5" ></text>
+</g>
+<g >
+<title>task_scheduler::BlockingThreadPoolScheduler::BatchState::~BatchState (2 samples, 0.09%)</title><rect x="248.4" y="197" width="1.1" height="15.0" fill="rgb(238,155,37)" rx="2" ry="2" />
+<text  x="251.44" y="207.5" ></text>
+</g>
+<g >
+<title>pthread_mutex_lock@@GLIBC_2.2.5 (42 samples, 1.89%)</title><rect x="723.2" y="245" width="22.2" height="15.0" fill="rgb(244,179,42)" rx="2" ry="2" />
+<text  x="726.19" y="255.5" >p..</text>
+</g>
+<g >
+<title>operator new (61 samples, 2.74%)</title><rect x="751.8" y="69" width="32.3" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="754.81" y="79.5" >op..</text>
+</g>
+<g >
+<title>execute (932 samples, 41.85%)</title><rect x="695.1" y="277" width="493.8" height="15.0" fill="rgb(236,144,34)" rx="2" ry="2" />
+<text  x="698.11" y="287.5" >execute</text>
+</g>
+<g >
+<title>__internal_syscall_cancel (1 samples, 0.04%)</title><rect x="655.4" y="261" width="0.5" height="15.0" fill="rgb(251,214,51)" rx="2" ry="2" />
+<text  x="658.37" y="271.5" ></text>
+</g>
+<g >
+<title>_int_free_create_chunk (9 samples, 0.40%)</title><rect x="827.6" y="165" width="4.7" height="15.0" fill="rgb(244,182,43)" rx="2" ry="2" />
+<text  x="830.58" y="175.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;int, std::allocator&lt;int&gt; &gt;* std::uninitialized_copy&lt;__gnu_cxx::__normal_iterator&lt;std::vector&lt;int, std::allocator&lt;int&gt; &gt; const*, std::vector&lt;std::vector&lt;int, std::allocator&lt;int&gt; &gt;, std::allocator&lt;std::vector&lt;int, std::allocator&lt;int&gt; &gt; &gt; &gt; &gt;, std::vector&lt;int, std::allocator&lt;int&gt; &gt;*&gt; (64 samples, 2.87%)</title><rect x="750.2" y="213" width="33.9" height="15.0" fill="rgb(233,133,31)" rx="2" ry="2" />
+<text  x="753.22" y="223.5" >st..</text>
+</g>
+<g >
+<title>std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;::_M_is_local (1 samples, 0.04%)</title><rect x="1188.9" y="181" width="0.6" height="15.0" fill="rgb(241,168,40)" rx="2" ry="2" />
+<text  x="1191.94" y="191.5" ></text>
+</g>
+<g >
+<title>_IO_putc (1 samples, 0.04%)</title><rect x="1189.5" y="245" width="0.5" height="15.0" fill="rgb(236,142,34)" rx="2" ry="2" />
+<text  x="1192.47" y="255.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Mod_range_hashing::operator (2 samples, 0.09%)</title><rect x="250.0" y="229" width="1.1" height="15.0" fill="rgb(230,116,27)" rx="2" ry="2" />
+<text  x="253.03" y="239.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Prime_rehash_policy::_M_state (5 samples, 0.22%)</title><rect x="862.5" y="149" width="2.7" height="15.0" fill="rgb(235,139,33)" rx="2" ry="2" />
+<text  x="865.55" y="159.5" ></text>
+</g>
+<g >
+<title>std::_Vector_base&lt;int, std::allocator&lt;int&gt; &gt;::_M_deallocate (28 samples, 1.26%)</title><rect x="275.5" y="261" width="14.8" height="15.0" fill="rgb(217,59,14)" rx="2" ry="2" />
+<text  x="278.46" y="271.5" ></text>
+</g>
+<g >
+<title>__GI___pthread_mutex_unlock_usercnt (20 samples, 0.90%)</title><rect x="669.7" y="277" width="10.6" height="15.0" fill="rgb(231,123,29)" rx="2" ry="2" />
+<text  x="672.68" y="287.5" ></text>
+</g>
+<g >
+<title>futex_wait (14 samples, 0.63%)</title><rect x="316.8" y="293" width="7.4" height="15.0" fill="rgb(235,138,33)" rx="2" ry="2" />
+<text  x="319.79" y="303.5" ></text>
+</g>
+<g >
+<title>_int_free_merge_chunk (2 samples, 0.09%)</title><rect x="832.9" y="197" width="1.0" height="15.0" fill="rgb(240,163,39)" rx="2" ry="2" />
+<text  x="835.87" y="207.5" ></text>
+</g>
+<g >
+<title>nlohmann::json_abi_v3_12_0::detail::parser&lt;nlohmann::json_abi_v3_12_0::basic_json&lt;std::map, std::vector, std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;, bool, long, unsigned long, double, std::allocator, nlohmann::json_abi_v3_12_0::adl_serializer, std::vector&lt;unsigned char, std::allocator&lt;unsigned char&gt; &gt;, void&gt;, nlohmann::json_abi_v3_12_0::detail::input_stream_adapter, false&gt;::~parser (1 samples, 0.04%)</title><rect x="1188.9" y="245" width="0.6" height="15.0" fill="rgb(252,217,52)" rx="2" ry="2" />
+<text  x="1191.94" y="255.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::find (87 samples, 3.91%)</title><rect x="507.5" y="309" width="46.1" height="15.0" fill="rgb(217,58,13)" rx="2" ry="2" />
+<text  x="510.54" y="319.5" >std:..</text>
+</g>
+<g >
+<title>__condvar_acquire_lock (14 samples, 0.63%)</title><rect x="1114.8" y="197" width="7.4" height="15.0" fill="rgb(205,3,0)" rx="2" ry="2" />
+<text  x="1117.76" y="207.5" ></text>
+</g>
+<g >
+<title>__pthread_mutex_cond_lock (10 samples, 0.45%)</title><rect x="685.0" y="293" width="5.3" height="15.0" fill="rgb(243,176,42)" rx="2" ry="2" />
+<text  x="688.04" y="303.5" ></text>
+</g>
+<g >
+<title>task_scheduler::BlockingThreadPoolScheduler::BatchState::BatchState (3 samples, 0.13%)</title><rect x="1062.3" y="229" width="1.6" height="15.0" fill="rgb(252,219,52)" rx="2" ry="2" />
+<text  x="1065.30" y="239.5" ></text>
+</g>
+<g >
+<title>operator new (9 samples, 0.40%)</title><rect x="1053.3" y="149" width="4.8" height="15.0" fill="rgb(216,51,12)" rx="2" ry="2" />
+<text  x="1056.30" y="159.5" ></text>
+</g>
+<g >
+<title>std::mutex::unlock (1 samples, 0.04%)</title><rect x="357.6" y="325" width="0.5" height="15.0" fill="rgb(227,105,25)" rx="2" ry="2" />
+<text  x="360.59" y="335.5" ></text>
+</g>
+<g >
+<title>lll_mutex_unlock_optimized (84 samples, 3.77%)</title><rect x="462.5" y="245" width="44.5" height="15.0" fill="rgb(243,177,42)" rx="2" ry="2" />
+<text  x="465.50" y="255.5" >lll_..</text>
+</g>
+<g >
+<title>__libc_malloc2 (1 samples, 0.04%)</title><rect x="1051.2" y="149" width="0.5" height="15.0" fill="rgb(218,61,14)" rx="2" ry="2" />
+<text  x="1054.18" y="159.5" ></text>
+</g>
+<g >
+<title>std::equal_to&lt;int&gt;::operator (26 samples, 1.17%)</title><rect x="539.9" y="229" width="13.7" height="15.0" fill="rgb(248,201,48)" rx="2" ry="2" />
+<text  x="542.86" y="239.5" ></text>
+</g>
+<g >
+<title>std::equal_to&lt;int&gt;::operator (1 samples, 0.04%)</title><rect x="300.4" y="165" width="0.5" height="15.0" fill="rgb(248,201,48)" rx="2" ry="2" />
+<text  x="303.36" y="175.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Hashtable_alloc&lt;std::allocator&lt;std::__detail::_Hash_node&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, false&gt; &gt; &gt;::_M_deallocate_node (2 samples, 0.09%)</title><rect x="248.4" y="261" width="1.1" height="15.0" fill="rgb(221,74,17)" rx="2" ry="2" />
+<text  x="251.44" y="271.5" ></text>
+</g>
+<g >
+<title>_int_free_maybe_trim (3 samples, 0.13%)</title><rect x="284.5" y="197" width="1.6" height="15.0" fill="rgb(254,226,54)" rx="2" ry="2" />
+<text  x="287.47" y="207.5" ></text>
+</g>
+<g >
+<title>_int_free_chunk (1 samples, 0.04%)</title><rect x="694.1" y="341" width="0.5" height="15.0" fill="rgb(215,46,11)" rx="2" ry="2" />
+<text  x="697.05" y="351.5" ></text>
+</g>
+<g >
+<title>std::pair&lt;std::__detail::_Node_iterator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, false, false&gt;, bool&gt; std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_emplace_uniq&lt;int const&amp;, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; (199 samples, 8.94%)</title><rect x="857.2" y="197" width="105.5" height="15.0" fill="rgb(232,124,29)" rx="2" ry="2" />
+<text  x="860.25" y="207.5" >std::pair&lt;st..</text>
+</g>
+<g >
+<title>_int_free_create_chunk (6 samples, 0.27%)</title><rect x="86.8" y="261" width="3.2" height="15.0" fill="rgb(244,182,43)" rx="2" ry="2" />
+<text  x="89.83" y="271.5" ></text>
+</g>
+<g >
+<title>__syscall_cancel_arch_end (4 samples, 0.18%)</title><rect x="655.9" y="261" width="2.1" height="15.0" fill="rgb(216,52,12)" rx="2" ry="2" />
+<text  x="658.90" y="271.5" ></text>
+</g>
+<g >
+<title>std::allocator_traits&lt;std::allocator&lt;std::__detail::_Hash_node&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, false&gt; &gt; &gt;::allocate (3 samples, 0.13%)</title><rect x="876.9" y="165" width="1.5" height="15.0" fill="rgb(228,106,25)" rx="2" ry="2" />
+<text  x="879.85" y="175.5" ></text>
+</g>
+<g >
+<title>__GI___pthread_mutex_unlock_usercnt (2 samples, 0.09%)</title><rect x="624.1" y="325" width="1.1" height="15.0" fill="rgb(231,123,29)" rx="2" ry="2" />
+<text  x="627.11" y="335.5" ></text>
+</g>
+<g >
+<title>unsigned long const&amp; std::min&lt;unsigned long&gt; (1 samples, 0.04%)</title><rect x="1186.8" y="229" width="0.6" height="15.0" fill="rgb(207,13,3)" rx="2" ry="2" />
+<text  x="1189.82" y="239.5" ></text>
+</g>
+<g >
+<title>pthread_mutex_unlock@@GLIBC_2.2.5 (80 samples, 3.59%)</title><rect x="580.7" y="325" width="42.3" height="15.0" fill="rgb(227,104,24)" rx="2" ry="2" />
+<text  x="583.66" y="335.5" >pth..</text>
+</g>
+<g >
+<title>std::mutex::lock (107 samples, 4.80%)</title><rect x="300.9" y="325" width="56.7" height="15.0" fill="rgb(244,180,43)" rx="2" ry="2" />
+<text  x="303.89" y="335.5" >std::m..</text>
+</g>
+<g >
+<title>operator delete (1 samples, 0.04%)</title><rect x="10.0" y="357" width="0.5" height="15.0" fill="rgb(247,196,46)" rx="2" ry="2" />
+<text  x="13.00" y="367.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;int, std::allocator&lt;int&gt; &gt;::~vector (28 samples, 1.26%)</title><rect x="275.5" y="293" width="14.8" height="15.0" fill="rgb(252,219,52)" rx="2" ry="2" />
+<text  x="278.46" y="303.5" ></text>
+</g>
+<g >
+<title>_int_free_merge_chunk (80 samples, 3.59%)</title><rect x="191.2" y="245" width="42.4" height="15.0" fill="rgb(240,163,39)" rx="2" ry="2" />
+<text  x="194.21" y="255.5" >_in..</text>
+</g>
+<g >
+<title>pthread_mutex_lock@@GLIBC_2.2.5 (83 samples, 3.73%)</title><rect x="14.2" y="357" width="44.0" height="15.0" fill="rgb(244,179,42)" rx="2" ry="2" />
+<text  x="17.24" y="367.5" >pthr..</text>
+</g>
+<g >
+<title>_int_free_maybe_trim (6 samples, 0.27%)</title><rect x="820.2" y="181" width="3.1" height="15.0" fill="rgb(254,226,54)" rx="2" ry="2" />
+<text  x="823.16" y="191.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_find_before_node (32 samples, 1.44%)</title><rect x="1033.2" y="181" width="16.9" height="15.0" fill="rgb(239,156,37)" rx="2" ry="2" />
+<text  x="1036.16" y="191.5" ></text>
+</g>
+<g >
+<title>_dl_sysdep_start (1 samples, 0.04%)</title><rect x="694.6" y="357" width="0.5" height="15.0" fill="rgb(234,137,32)" rx="2" ry="2" />
+<text  x="697.58" y="367.5" ></text>
+</g>
+<g >
+<title>std::operator- (5 samples, 0.22%)</title><rect x="1082.4" y="197" width="2.7" height="15.0" fill="rgb(226,98,23)" rx="2" ry="2" />
+<text  x="1085.44" y="207.5" ></text>
+</g>
+<g >
+<title>bool nlohmann::json_abi_v3_12_0::detail::parser&lt;nlohmann::json_abi_v3_12_0::basic_json&lt;std::map, std::vector, std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;, bool, long, unsigned long, double, std::allocator, nlohmann::json_abi_v3_12_0::adl_serializer, std::vector&lt;unsigned char, std::allocator&lt;unsigned char&gt; &gt;, void&gt;, nlohmann::json_abi_v3_12_0::detail::input_stream_adapter, false&gt;::parse_dom&lt;nlohmann::json_abi_v3_12_0::detail::json_sax_dom_parser&lt;nlohmann::json_abi_v3_12_0::basic_json&lt;std::map, std::vector, std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;, bool, long, unsigned long, double, std::allocator, nlohmann::json_abi_v3_12_0::adl_serializer, std::vector&lt;unsigned char, std::allocator&lt;unsigned char&gt; &gt;, void&gt;, nlohmann::json_abi_v3_12_0::detail::input_stream_adapter, true, nlohmann::json_abi_v3_12_0::detail::lexer&lt;nlohmann::json_abi_v3_12_0::basic_json&lt;std::map, std::vector, std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;, bool, long, unsigned long, double, std::allocator, nlohmann::json_abi_v3_12_0::adl_serializer, std::vector&lt;unsigned char, std::allocator&lt;unsigned char&gt; &gt;, void&gt;, nlohmann::json_abi_v3_12_0::detail::input_stream_adapter, false&gt; &gt; &gt; (1 samples, 0.04%)</title><rect x="1188.9" y="133" width="0.6" height="15.0" fill="rgb(228,110,26)" rx="2" ry="2" />
+<text  x="1191.94" y="143.5" ></text>
+</g>
+<g >
+<title>_dl_protect_relro (1 samples, 0.04%)</title><rect x="694.6" y="309" width="0.5" height="15.0" fill="rgb(221,74,17)" rx="2" ry="2" />
+<text  x="697.58" y="319.5" ></text>
+</g>
+<g >
+<title>void std::_Construct&lt;std::vector&lt;int, std::allocator&lt;int&gt; &gt;, std::vector&lt;int, std::allocator&lt;int&gt; &gt; const&amp;&gt; (63 samples, 2.83%)</title><rect x="750.7" y="181" width="33.4" height="15.0" fill="rgb(246,191,45)" rx="2" ry="2" />
+<text  x="753.75" y="191.5" >vo..</text>
+</g>
+<g >
+<title>lll_mutex_unlock_optimized (71 samples, 3.19%)</title><rect x="1149.2" y="181" width="37.6" height="15.0" fill="rgb(243,177,42)" rx="2" ry="2" />
+<text  x="1152.20" y="191.5" >lll..</text>
+</g>
+<g >
+<title>void std::__assign_one&lt;false, task_scheduler::BlockingThreadPoolScheduler::WorkItem**, task_scheduler::BlockingThreadPoolScheduler::WorkItem**&gt; (1 samples, 0.04%)</title><rect x="296.7" y="149" width="0.5" height="15.0" fill="rgb(213,37,8)" rx="2" ry="2" />
+<text  x="299.65" y="159.5" ></text>
+</g>
+<g >
+<title>__condvar_get_private (33 samples, 1.48%)</title><rect x="662.8" y="293" width="17.5" height="15.0" fill="rgb(224,88,21)" rx="2" ry="2" />
+<text  x="665.79" y="303.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_insert_unique_node (13 samples, 0.58%)</title><rect x="858.3" y="181" width="6.9" height="15.0" fill="rgb(230,116,27)" rx="2" ry="2" />
+<text  x="861.31" y="191.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_insert_bucket_begin (5 samples, 0.22%)</title><rect x="859.9" y="165" width="2.6" height="15.0" fill="rgb(228,106,25)" rx="2" ry="2" />
+<text  x="862.90" y="175.5" ></text>
+</g>
+<g >
+<title>__GI___lll_lock_wake (30 samples, 1.35%)</title><rect x="1091.4" y="213" width="15.9" height="15.0" fill="rgb(210,23,5)" rx="2" ry="2" />
+<text  x="1094.45" y="223.5" ></text>
+</g>
+<g >
+<title>__GI___clone3 (1,292 samples, 58.02%)</title><rect x="10.0" y="405" width="684.6" height="15.0" fill="rgb(218,60,14)" rx="2" ry="2" />
+<text  x="13.00" y="415.5" >__GI___clone3</text>
+</g>
+<g >
+<title>std::__exception_ptr::exception_ptr::~exception_ptr (1 samples, 0.04%)</title><rect x="80.5" y="341" width="0.5" height="15.0" fill="rgb(221,77,18)" rx="2" ry="2" />
+<text  x="83.47" y="351.5" ></text>
+</g>
+<g >
+<title>void std::vector&lt;int, std::allocator&lt;int&gt; &gt;::_M_realloc_append&lt;int const&amp;&gt; (16 samples, 0.72%)</title><rect x="1051.2" y="213" width="8.5" height="15.0" fill="rgb(236,147,35)" rx="2" ry="2" />
+<text  x="1054.18" y="223.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Hash_code_base&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::__detail::_Select1st, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, false&gt;::_M_hash_code (1 samples, 0.04%)</title><rect x="1050.1" y="181" width="0.5" height="15.0" fill="rgb(212,32,7)" rx="2" ry="2" />
+<text  x="1053.12" y="191.5" ></text>
+</g>
+<g >
+<title>__condvar_set_orig_size (8 samples, 0.36%)</title><rect x="1134.4" y="181" width="4.2" height="15.0" fill="rgb(253,221,52)" rx="2" ry="2" />
+<text  x="1137.36" y="191.5" ></text>
+</g>
+<g >
+<title>task_scheduler::BlockingThreadPoolScheduler::WorkItem** std::copy&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem**, task_scheduler::BlockingThreadPoolScheduler::WorkItem**&gt; (1 samples, 0.04%)</title><rect x="296.7" y="213" width="0.5" height="15.0" fill="rgb(229,110,26)" rx="2" ry="2" />
+<text  x="299.65" y="223.5" ></text>
+</g>
+<g >
+<title>__GI___futex_abstimed_wait_cancelable64 (7 samples, 0.31%)</title><rect x="655.4" y="293" width="3.7" height="15.0" fill="rgb(215,48,11)" rx="2" ry="2" />
+<text  x="658.37" y="303.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Mod_range_hashing::operator (12 samples, 0.54%)</title><rect x="236.8" y="229" width="6.3" height="15.0" fill="rgb(230,116,27)" rx="2" ry="2" />
+<text  x="239.78" y="239.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_find_before_node (4 samples, 0.18%)</title><rect x="1086.1" y="149" width="2.2" height="15.0" fill="rgb(239,156,37)" rx="2" ry="2" />
+<text  x="1089.15" y="159.5" ></text>
+</g>
+<g >
+<title>void std::__new_allocator&lt;std::__detail::_Hash_node&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, false&gt; &gt;::construct&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, int const&amp;, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; (158 samples, 7.09%)</title><rect x="878.4" y="149" width="83.8" height="15.0" fill="rgb(225,92,22)" rx="2" ry="2" />
+<text  x="881.44" y="159.5" >void std:..</text>
+</g>
+<g >
+<title>tcache_thread_shutdown (1 samples, 0.04%)</title><rect x="694.1" y="357" width="0.5" height="15.0" fill="rgb(212,32,7)" rx="2" ry="2" />
+<text  x="697.05" y="367.5" ></text>
+</g>
+<g >
+<title>nlohmann::json_abi_v3_12_0::basic_json&lt;std::map, std::vector, std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;, bool, long, unsigned long, double, std::allocator, nlohmann::json_abi_v3_12_0::adl_serializer, std::vector&lt;unsigned char, std::allocator&lt;unsigned char&gt; &gt;, void&gt; nlohmann::json_abi_v3_12_0::basic_json&lt;std::map, std::vector, std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;, bool, long, unsigned long, double, std::allocator, nlohmann::json_abi_v3_12_0::adl_serializer, std::vector&lt;unsigned char, std::allocator&lt;unsigned char&gt; &gt;, void&gt;::parse&lt;std::basic_ifstream&lt;char, std::char_traits&lt;char&gt; &gt;&amp;&gt; (1 samples, 0.04%)</title><rect x="1188.9" y="277" width="0.6" height="15.0" fill="rgb(246,192,46)" rx="2" ry="2" />
+<text  x="1191.94" y="287.5" ></text>
+</g>
+<g >
+<title>bool nlohmann::json_abi_v3_12_0::detail::parser&lt;nlohmann::json_abi_v3_12_0::basic_json&lt;std::map, std::vector, std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;, bool, long, unsigned long, double, std::allocator, nlohmann::json_abi_v3_12_0::adl_serializer, std::vector&lt;unsigned char, std::allocator&lt;unsigned char&gt; &gt;, void&gt;, nlohmann::json_abi_v3_12_0::detail::input_stream_adapter, false&gt;::finish_input&lt;nlohmann::json_abi_v3_12_0::detail::json_sax_dom_parser&lt;nlohmann::json_abi_v3_12_0::basic_json&lt;std::map, std::vector, std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;, bool, long, unsigned long, double, std::allocator, nlohmann::json_abi_v3_12_0::adl_serializer, std::vector&lt;unsigned char, std::allocator&lt;unsigned char&gt; &gt;, void&gt;, nlohmann::json_abi_v3_12_0::detail::input_stream_adapter, true, nlohmann::json_abi_v3_12_0::detail::lexer&lt;nlohmann::json_abi_v3_12_0::basic_json&lt;std::map, std::vector, std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;, bool, long, unsigned long, double, std::allocator, nlohmann::json_abi_v3_12_0::adl_serializer, std::vector&lt;unsigned char, std::allocator&lt;unsigned char&gt; &gt;, void&gt;, nlohmann::json_abi_v3_12_0::detail::input_stream_adapter, false&gt; &gt; &gt; (1 samples, 0.04%)</title><rect x="1188.9" y="117" width="0.6" height="15.0" fill="rgb(219,67,16)" rx="2" ry="2" />
+<text  x="1191.94" y="127.5" ></text>
+</g>
+<g >
+<title>std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;::~basic_string (934 samples, 41.94%)</title><rect x="695.1" y="309" width="494.9" height="15.0" fill="rgb(248,201,48)" rx="2" ry="2" />
+<text  x="698.11" y="319.5" >std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::alloc..</text>
+</g>
+<g >
+<title>std::allocator_traits&lt;std::allocator&lt;int&gt; &gt;::allocate (13 samples, 0.58%)</title><rect x="1051.2" y="181" width="6.9" height="15.0" fill="rgb(248,200,47)" rx="2" ry="2" />
+<text  x="1054.18" y="191.5" ></text>
+</g>
+<g >
+<title>__condvar_release_lock (2 samples, 0.09%)</title><rect x="579.1" y="309" width="1.0" height="15.0" fill="rgb(213,41,9)" rx="2" ry="2" />
+<text  x="582.07" y="319.5" ></text>
+</g>
+<g >
+<title>unlink_chunk.isra.0 (2 samples, 0.09%)</title><rect x="88.9" y="245" width="1.1" height="15.0" fill="rgb(248,198,47)" rx="2" ry="2" />
+<text  x="91.95" y="255.5" ></text>
+</g>
+<g >
+<title>elf_machine_rela (1 samples, 0.04%)</title><rect x="694.6" y="261" width="0.5" height="15.0" fill="rgb(230,117,28)" rx="2" ry="2" />
+<text  x="697.58" y="271.5" ></text>
+</g>
+<g >
+<title>nlohmann::json_abi_v3_12_0::detail::lexer&lt;nlohmann::json_abi_v3_12_0::basic_json&lt;std::map, std::vector, std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;, bool, long, unsigned long, double, std::allocator, nlohmann::json_abi_v3_12_0::adl_serializer, std::vector&lt;unsigned char, std::allocator&lt;unsigned char&gt; &gt;, void&gt;, nlohmann::json_abi_v3_12_0::detail::input_stream_adapter, false&gt;::skip_whitespace (1 samples, 0.04%)</title><rect x="1188.9" y="53" width="0.6" height="15.0" fill="rgb(233,131,31)" rx="2" ry="2" />
+<text  x="1191.94" y="63.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;int, std::allocator&lt;int&gt; &gt;::end (1 samples, 0.04%)</title><rect x="274.4" y="293" width="0.5" height="15.0" fill="rgb(214,44,10)" rx="2" ry="2" />
+<text  x="277.40" y="303.5" ></text>
+</g>
+<g >
+<title>operator delete (1 samples, 0.04%)</title><rect x="707.3" y="245" width="0.5" height="15.0" fill="rgb(247,196,46)" rx="2" ry="2" />
+<text  x="710.30" y="255.5" ></text>
+</g>
+<g >
+<title>pthread_cond_wait@@GLIBC_2.3.2 (1 samples, 0.04%)</title><rect x="13.7" y="357" width="0.5" height="15.0" fill="rgb(253,221,53)" rx="2" ry="2" />
+<text  x="16.71" y="367.5" ></text>
+</g>
+<g >
+<title>__gnu_cxx::__normal_iterator&lt;int*, std::vector&lt;int, std::allocator&lt;int&gt; &gt; &gt;::__normal_iterator (1 samples, 0.04%)</title><rect x="273.9" y="277" width="0.5" height="15.0" fill="rgb(207,11,2)" rx="2" ry="2" />
+<text  x="276.87" y="287.5" ></text>
+</g>
+<g >
+<title>task_scheduler::BlockingThreadPoolScheduler::enqueueBatch (46 samples, 2.07%)</title><rect x="1063.9" y="229" width="24.4" height="15.0" fill="rgb(234,133,31)" rx="2" ry="2" />
+<text  x="1066.89" y="239.5" >t..</text>
+</g>
+<g >
+<title>__malloc_arena_thread_freeres (1 samples, 0.04%)</title><rect x="694.1" y="373" width="0.5" height="15.0" fill="rgb(245,184,44)" rx="2" ry="2" />
+<text  x="697.05" y="383.5" ></text>
+</g>
+<g >
+<title>malloc@plt (1 samples, 0.04%)</title><rect x="879.5" y="117" width="0.5" height="15.0" fill="rgb(246,192,46)" rx="2" ry="2" />
+<text  x="882.50" y="127.5" ></text>
+</g>
+<g >
+<title>std::__detail::_Map_base&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt;, true&gt;::at (6 samples, 0.27%)</title><rect x="1085.1" y="197" width="3.2" height="15.0" fill="rgb(229,112,26)" rx="2" ry="2" />
+<text  x="1088.09" y="207.5" ></text>
+</g>
+<g >
+<title>__gnu_cxx::__normal_iterator&lt;int const*, std::vector&lt;int, std::allocator&lt;int&gt; &gt; &gt;::__normal_iterator (1 samples, 0.04%)</title><rect x="1050.6" y="213" width="0.6" height="15.0" fill="rgb(241,166,39)" rx="2" ry="2" />
+<text  x="1053.65" y="223.5" ></text>
+</g>
+<g >
+<title>__GI___pthread_mutex_unlock_usercnt (1 samples, 0.04%)</title><rect x="747.0" y="229" width="0.6" height="15.0" fill="rgb(231,123,29)" rx="2" ry="2" />
+<text  x="750.04" y="239.5" ></text>
+</g>
+<g >
+<title>std::__new_allocator&lt;int&gt;::allocate (61 samples, 2.74%)</title><rect x="751.8" y="85" width="32.3" height="15.0" fill="rgb(212,34,8)" rx="2" ry="2" />
+<text  x="754.81" y="95.5" >st..</text>
+</g>
+<g >
+<title>std::deque&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem, std::allocator&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; &gt;::size (5 samples, 0.22%)</title><rect x="1082.4" y="213" width="2.7" height="15.0" fill="rgb(227,105,25)" rx="2" ry="2" />
+<text  x="1085.44" y="223.5" ></text>
+</g>
+<g >
+<title>std::mutex::lock (161 samples, 7.23%)</title><rect x="358.1" y="309" width="85.3" height="15.0" fill="rgb(244,180,43)" rx="2" ry="2" />
+<text  x="361.12" y="319.5" >std::mutex..</text>
+</g>
+<g >
+<title>std::equal_to&lt;int&gt;::operator (7 samples, 0.31%)</title><rect x="268.6" y="181" width="3.7" height="15.0" fill="rgb(248,201,48)" rx="2" ry="2" />
+<text  x="271.57" y="191.5" ></text>
+</g>
+<g >
+<title>unlink_chunk.isra.0 (4 samples, 0.18%)</title><rect x="233.6" y="245" width="2.1" height="15.0" fill="rgb(248,198,47)" rx="2" ry="2" />
+<text  x="236.60" y="255.5" ></text>
+</g>
+<g >
+<title>int* std::__uninitialized_default_n_a&lt;int*, unsigned long, int&gt; (1 samples, 0.04%)</title><rect x="749.7" y="213" width="0.5" height="15.0" fill="rgb(239,160,38)" rx="2" ry="2" />
+<text  x="752.69" y="223.5" ></text>
+</g>
+<g >
+<title>task_scheduler::BlockingThreadPoolScheduler::notifyWorkers (186 samples, 8.35%)</title><rect x="1088.3" y="229" width="98.5" height="15.0" fill="rgb(222,82,19)" rx="2" ry="2" />
+<text  x="1091.27" y="239.5" >task_schedu..</text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_find_before_node (62 samples, 2.78%)</title><rect x="520.8" y="277" width="32.8" height="15.0" fill="rgb(239,156,37)" rx="2" ry="2" />
+<text  x="523.79" y="287.5" >st..</text>
+</g>
+<g >
+<title>pthread_mutex_unlock@@GLIBC_2.2.5 (7 samples, 0.31%)</title><rect x="59.3" y="357" width="3.7" height="15.0" fill="rgb(227,104,24)" rx="2" ry="2" />
+<text  x="62.28" y="367.5" ></text>
+</g>
+<g >
+<title>std::_Vector_base&lt;int, std::allocator&lt;int&gt; &gt;::_M_allocate (13 samples, 0.58%)</title><rect x="1051.2" y="197" width="6.9" height="15.0" fill="rgb(216,52,12)" rx="2" ry="2" />
+<text  x="1054.18" y="207.5" ></text>
+</g>
+<g >
+<title>std::__detail::_RehashStateGuard&lt;std::__detail::_Prime_rehash_policy&gt;::_RehashStateGuard (5 samples, 0.22%)</title><rect x="862.5" y="165" width="2.7" height="15.0" fill="rgb(235,138,33)" rx="2" ry="2" />
+<text  x="865.55" y="175.5" ></text>
+</g>
+<g >
+<title>_dl_start_user (1 samples, 0.04%)</title><rect x="694.6" y="405" width="0.5" height="15.0" fill="rgb(236,145,34)" rx="2" ry="2" />
+<text  x="697.58" y="415.5" ></text>
+</g>
+<g >
+<title>unlink_chunk.isra.0 (4 samples, 0.18%)</title><rect x="830.2" y="149" width="2.1" height="15.0" fill="rgb(248,198,47)" rx="2" ry="2" />
+<text  x="833.22" y="159.5" ></text>
+</g>
+<g >
+<title>std::deque&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem, std::allocator&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; &gt;::size (3 samples, 0.13%)</title><rect x="297.2" y="277" width="1.6" height="15.0" fill="rgb(227,105,25)" rx="2" ry="2" />
+<text  x="300.18" y="287.5" ></text>
+</g>
+<g >
+<title>std::deque&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem, std::allocator&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; &gt;::push_back (13 samples, 0.58%)</title><rect x="290.3" y="277" width="6.9" height="15.0" fill="rgb(241,167,40)" rx="2" ry="2" />
+<text  x="293.30" y="287.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_locate (7 samples, 0.31%)</title><rect x="249.5" y="277" width="3.7" height="15.0" fill="rgb(253,225,53)" rx="2" ry="2" />
+<text  x="252.50" y="287.5" ></text>
+</g>
+<g >
+<title>int* std::__uninitialized_default_n_1&lt;true&gt;::__uninit_default_n&lt;int*, unsigned long&gt; (1 samples, 0.04%)</title><rect x="749.7" y="181" width="0.5" height="15.0" fill="rgb(212,35,8)" rx="2" ry="2" />
+<text  x="752.69" y="191.5" ></text>
+</g>
+<g >
+<title>std::mutex::unlock (119 samples, 5.34%)</title><rect x="444.0" y="309" width="63.0" height="15.0" fill="rgb(227,105,25)" rx="2" ry="2" />
+<text  x="446.96" y="319.5" >std::m..</text>
+</g>
+<g >
+<title>std::_Vector_base&lt;int, std::allocator&lt;int&gt; &gt;::_Vector_impl::_Vector_impl (3 samples, 0.13%)</title><rect x="1062.3" y="181" width="1.6" height="15.0" fill="rgb(236,142,34)" rx="2" ry="2" />
+<text  x="1065.30" y="191.5" ></text>
+</g>
+<g >
+<title>void std::__new_allocator&lt;std::__detail::_Hash_node&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, false&gt; &gt;::destroy&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt; (2 samples, 0.09%)</title><rect x="248.4" y="229" width="1.1" height="15.0" fill="rgb(248,200,48)" rx="2" ry="2" />
+<text  x="251.44" y="239.5" ></text>
+</g>
+<g >
+<title>_int_free_chunk (223 samples, 10.01%)</title><rect x="117.6" y="261" width="118.1" height="15.0" fill="rgb(215,46,11)" rx="2" ry="2" />
+<text  x="120.56" y="271.5" >_int_free_chunk</text>
+</g>
+<g >
+<title>_int_malloc (77 samples, 3.46%)</title><rect x="918.7" y="85" width="40.8" height="15.0" fill="rgb(215,47,11)" rx="2" ry="2" />
+<text  x="921.71" y="95.5" >_in..</text>
+</g>
+<g >
+<title>nlohmann::json_abi_v3_12_0::detail::parser&lt;nlohmann::json_abi_v3_12_0::basic_json&lt;std::map, std::vector, std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;, bool, long, unsigned long, double, std::allocator, nlohmann::json_abi_v3_12_0::adl_serializer, std::vector&lt;unsigned char, std::allocator&lt;unsigned char&gt; &gt;, void&gt;, nlohmann::json_abi_v3_12_0::detail::input_stream_adapter, false&gt;::get_token_expecting (1 samples, 0.04%)</title><rect x="1188.9" y="85" width="0.6" height="15.0" fill="rgb(222,81,19)" rx="2" ry="2" />
+<text  x="1191.94" y="95.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;int, std::allocator&lt;int&gt; &gt;::vector (1 samples, 0.04%)</title><rect x="749.7" y="245" width="0.5" height="15.0" fill="rgb(216,53,12)" rx="2" ry="2" />
+<text  x="752.69" y="255.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_bucket_index (3 samples, 0.13%)</title><rect x="258.5" y="229" width="1.6" height="15.0" fill="rgb(239,156,37)" rx="2" ry="2" />
+<text  x="261.50" y="239.5" ></text>
+</g>
+<g >
+<title>lll_mutex_lock_optimized (45 samples, 2.02%)</title><rect x="333.7" y="293" width="23.9" height="15.0" fill="rgb(209,22,5)" rx="2" ry="2" />
+<text  x="336.74" y="303.5" >l..</text>
+</g>
+<g >
+<title>std::__new_allocator&lt;std::__detail::_Hash_node&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, false&gt; &gt;::allocate (3 samples, 0.13%)</title><rect x="876.9" y="149" width="1.5" height="15.0" fill="rgb(242,171,41)" rx="2" ry="2" />
+<text  x="879.85" y="159.5" ></text>
+</g>
+<g >
+<title>__GI___lll_lock_wake (43 samples, 1.93%)</title><rect x="555.2" y="325" width="22.8" height="15.0" fill="rgb(210,23,5)" rx="2" ry="2" />
+<text  x="558.23" y="335.5" >_..</text>
+</g>
+<g >
+<title>lll_mutex_lock_optimized (45 samples, 2.02%)</title><rect x="999.8" y="165" width="23.8" height="15.0" fill="rgb(209,22,5)" rx="2" ry="2" />
+<text  x="1002.78" y="175.5" >l..</text>
+</g>
+<g >
+<title>_dl_start (1 samples, 0.04%)</title><rect x="694.6" y="389" width="0.5" height="15.0" fill="rgb(237,151,36)" rx="2" ry="2" />
+<text  x="697.58" y="399.5" ></text>
+</g>
+<g >
+<title>int* std::__uninitialized_default_n&lt;int*, unsigned long&gt; (1 samples, 0.04%)</title><rect x="749.7" y="197" width="0.5" height="15.0" fill="rgb(209,20,4)" rx="2" ry="2" />
+<text  x="752.69" y="207.5" ></text>
+</g>
+<g >
+<title>std::_Hashtable&lt;int, std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt;, std::allocator&lt;std::pair&lt;int const, task_scheduler::BlockingThreadPoolScheduler::BatchState&gt; &gt;, std::__detail::_Select1st, std::equal_to&lt;int&gt;, std::hash&lt;int&gt;, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits&lt;false, false, true&gt; &gt;::_M_bucket_index (25 samples, 1.12%)</title><rect x="507.5" y="277" width="13.3" height="15.0" fill="rgb(239,156,37)" rx="2" ry="2" />
+<text  x="510.54" y="287.5" ></text>
+</g>
+<g >
+<title>pthread_mutex_lock@plt (2 samples, 0.09%)</title><rect x="58.2" y="357" width="1.1" height="15.0" fill="rgb(213,39,9)" rx="2" ry="2" />
+<text  x="61.22" y="367.5" ></text>
+</g>
+<g >
+<title>void std::__new_allocator&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt;::construct&lt;task_scheduler::BlockingThreadPoolScheduler::WorkItem, task_scheduler::BlockingThreadPoolScheduler::WorkItem&gt; (22 samples, 0.99%)</title><rect x="1065.0" y="165" width="11.6" height="15.0" fill="rgb(206,6,1)" rx="2" ry="2" />
+<text  x="1067.95" y="175.5" ></text>
+</g>
+<g >
+<title>pthread_mutex_unlock@@GLIBC_2.2.5 (4 samples, 0.18%)</title><rect x="745.4" y="245" width="2.2" height="15.0" fill="rgb(227,104,24)" rx="2" ry="2" />
+<text  x="748.45" y="255.5" ></text>
+</g>
+<g >
+<title>execute (934 samples, 41.94%)</title><rect x="695.1" y="293" width="494.9" height="15.0" fill="rgb(236,144,34)" rx="2" ry="2" />
+<text  x="698.11" y="303.5" >execute</text>
+</g>
+<g >
+<title>__libc_malloc2 (9 samples, 0.40%)</title><rect x="1053.3" y="133" width="4.8" height="15.0" fill="rgb(218,61,14)" rx="2" ry="2" />
+<text  x="1056.30" y="143.5" ></text>
+</g>
+</g>
+</svg>

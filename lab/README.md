@@ -41,3 +41,5 @@
 - **剖析工具**：统一使用 **Linux `perf`**（`perf record -e cpu-clock:u -F 999 -g --call-graph fp`、`perf stat`）配合 Brendan Gregg 官方 **`FlameGraph`** 生成交互式 `.svg` 火焰图定位热点。
 - **环境控制**：记录 CPU 型号、核数与缓存层级、编译器版本与优化选项（`-O3 -g -DNDEBUG -fno-omit-frame-pointer`）；尽量绑在同类物理核上，并给生产者线程单独留核。
 - **产物目录**：建议把每次实验的原始 CSV、火焰图和汇总脚本统一放在 `lab/results/` 下（按 `exp1/` ~ `exp5/` 分目录），最终整理成一份性能报告。
+
+[A/B 基线数据与复现步骤](results/exp1/README.md)
