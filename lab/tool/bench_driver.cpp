@@ -1,12 +1,15 @@
 #include "json.hpp"
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -72,6 +75,22 @@ public:
   }
 };
 
+struct GateGuard {
+  startgate *gate = nullptr;
+  task_scheduler::BlockingThreadPoolScheduler *sched = nullptr;
+
+  ~GateGuard() {
+    if (gate)
+      gate->unlock();
+    if (sched) {
+      try {
+        sched->waitForAll();
+      } catch (...) {
+      }
+    }
+  }
+};
+
 struct Arg {
   std::string path = ".";
   submitMode mode = submitMode::natural; // onlyfor bitgraph
@@ -92,9 +111,9 @@ struct GraphData {
   std::vector<int> task_per_batch;
 };
 
-void print_help(const char *prog) {
+void print_help() {
   std::cout
-      << "Usage: " << prog << " [options]\n\n"
+      << "Usage: " << "./bench_X" << " [options]\n\n"
       << "Options:\n"
       << "  --path, --p <file>          Path to JSON v1 workload file\n"
       << "  --mode, --m <mode>          Submit mode: natural (1) | "
@@ -161,6 +180,7 @@ Arg parse_argv(const std::vector<std::string> &vargv_) {
     } else if (k == "--verified" || k == "--v") {
       arg.is_verify = true;
     } else {
+      print_help();
       throw std::invalid_argument("invalid argument");
     }
   }
@@ -193,46 +213,72 @@ GraphData parse_json_to_graphdata(const json &js, const Arg arg) {
   return graphdata;
 }
 
-void executeOneRound(testTask &task, GraphData &graphdata,
+using Clock = std::chrono::steady_clock;
+using Scheduler = task_scheduler::BlockingThreadPoolScheduler;
+using TaskId = task_scheduler::TaskId;
 
-                     task_scheduler::BlockingThreadPoolScheduler &sched) {
-  std::vector<task_scheduler::TaskId> ids(graphdata.num_batches);
-  std::vector<task_scheduler::TaskId> deps;
-  for (size_t i = 0; i < graphdata.num_batches; i++) {
-    deps.clear();
-    for (auto p : graphdata.preds[i]) {
-      deps.push_back(ids[p]);
-    }
-    ids[i] = sched.submit(&task, graphdata.task_per_batch[i], deps);
-  }
-  sched.waitForAll();
+struct RoundTiming {
+  Clock::time_point t0, t1, t2, t3;
+  std::optional<Clock::time_point> tg;
+};
 
-  sched.releaseHistory();
+// Only the C and D schedulers support capacity hints.
+template <typename Pool>
+auto reserveIfSupported(Pool &pool, size_t count, int)
+    -> decltype(pool.reserveBatches(count), void()) {
+  pool.reserveBatches(count);
 }
 
-void executeOneRoundControlled(
-    testTask &task, startgate &gate, GraphData &graphdata,
-    task_scheduler::BlockingThreadPoolScheduler &sched) {
+template <typename Pool> void reserveIfSupported(Pool &, size_t, long) {
+  throw std::invalid_argument(
+      "--hint requires a scheduler with reserveBatches");
+}
 
-  std::vector<task_scheduler::TaskId> ids(graphdata.num_batches);
-  std::vector<task_scheduler::TaskId> deps;
-  ids[0] = sched.submit(&gate, graphdata.task_per_batch[0], deps);
-  for (size_t i = 1; i < graphdata.num_batches; i++) {
-    deps.clear();
-    for (auto p : graphdata.preds[i]) {
-      deps.push_back(ids[p]);
-    }
-    ids[i] = sched.submit(&task, graphdata.task_per_batch[i], deps);
+RoundTiming executeOneRound(testTask &task, startgate *gate,
+                            const GraphData &graph, Scheduler &sched, bool hint,
+                            TaskId firstId) {
+  if (graph.num_batches > std::numeric_limits<TaskId>::max() - firstId)
+    throw std::overflow_error("task ID space exhausted");
+
+  auto deps = graph.preds;
+  for (auto &batch : deps)
+    for (auto &id : batch)
+      id += firstId;
+  std::vector<TaskId> ids(graph.num_batches);
+
+  RoundTiming time;
+  GateGuard guard{gate, &sched};
+  time.t0 = Clock::now();
+  if (hint)
+    reserveIfSupported(sched, graph.num_batches, 0);
+  time.t1 = hint ? Clock::now() : time.t0;
+
+  for (int i = 0; i < graph.num_batches; ++i) {
+    task_scheduler::Task *work = &task;
+    if (gate && i == 0)
+      work = gate;
+    ids[i] = sched.submit(work, graph.task_per_batch[i], deps[i]);
   }
-  gate.unlock();
+  time.t2 = Clock::now();
+  if (gate) {
+    time.tg = Clock::now();
+    gate->unlock();
+  }
   sched.waitForAll();
+  guard.sched = nullptr;
+  time.t3 = Clock::now();
 
   sched.releaseHistory();
+  for (int i = 0; i < graph.num_batches; ++i)
+    if (ids[i] != firstId + i)
+      throw std::logic_error("unexpected batch ID");
+  return time;
 }
 
 void execute(Arg &arg) {
   if (arg.is_verify) {
     // TODO : run default verify branches
+    std::cerr << "\033[31;1;4mTHIS IS A TODO THAT I DONT WANT TODO!\033[0m\n";
     return;
   }
   json js;
@@ -242,57 +288,46 @@ void execute(Arg &arg) {
   js = json::parse(path);
   GraphData graphdata = parse_json_to_graphdata(js, arg);
 
-  if (arg.mode == submitMode::controlled) {
-    task_scheduler::BlockingThreadPoolScheduler sched(arg.worker_count);
-    testTask task(arg.work_load);
+  if (graphdata.num_batches == 0)
+    throw std::invalid_argument("empty workload");
 
-    for (size_t r = 0; r < arg.warm_up_rounds; r++) {
-      startgate gate(arg.work_load);
-      executeOneRoundControlled(task, gate, graphdata, sched);
-    }
-    long long totalTime = 0;
-    for (size_t r = 0; r < arg.formal_rounds; r++) {
-      startgate gate(arg.work_load);
-      auto startTime = std::chrono::steady_clock::now();
-      executeOneRoundControlled(task, gate, graphdata, sched);
-      auto endTime = std::chrono::steady_clock::now();
-      auto elapse = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        endTime - startTime)
-                        .count();
-      totalTime += elapse;
-    }
-    long long averageTime = totalTime / arg.formal_rounds;
+  testTask task(arg.work_load);
+  Scheduler sched(arg.worker_count);
+  TaskId firstId = 0;
+  auto runRound = [&]() {
+    std::optional<startgate> gate;
+    if (arg.mode == submitMode::controlled)
+      gate.emplace(arg.work_load);
+    auto time = executeOneRound(task, gate ? &*gate : nullptr, graphdata, sched,
+                                arg.hint, firstId);
+    firstId += graphdata.num_batches;
+    return time;
+  };
 
-    std::cout << "Avg Time:" << averageTime << "ns\n";
+  for (size_t r = 0; r < arg.warm_up_rounds; ++r)
+    runRound();
 
-  } else {
-    task_scheduler::BlockingThreadPoolScheduler sched(arg.worker_count);
-    testTask task(arg.work_load);
-
-    for (size_t r = 0; r < arg.warm_up_rounds; r++) {
-      executeOneRound(task, graphdata, sched);
-    }
-    long long totalTime = 0;
-    for (size_t r = 0; r < arg.formal_rounds; r++) {
-      auto startTime = std::chrono::steady_clock::now();
-      executeOneRound(task, graphdata, sched);
-      auto endTime = std::chrono::steady_clock::now();
-      auto elapse = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        endTime - startTime)
-                        .count();
-      totalTime += elapse;
-    }
-    long long averageTime = totalTime / arg.formal_rounds;
-
-    std::cout << "Avg Time:" << averageTime << "ns\n";
+  auto ns = [](Clock::duration d) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(d).count();
+  };
+  long long totalTime = 0;
+  std::cout << "round,wall_ns,reserve_ns,submit_ns,drain_ns\n";
+  for (size_t r = 0; r < arg.formal_rounds; ++r) {
+    const auto t = runRound();
+    const auto wall = ns(t.t3 - t.t0);
+    totalTime += wall;
+    std::cout << r + 1 << ',' << wall << ',' << ns(t.t1 - t.t0) << ','
+              << ns(t.t2 - t.t1) << ',' << ns(t.t3 - t.tg.value_or(t.t2))
+              << '\n';
   }
+  std::cout << "Avg Time:" << totalTime / arg.formal_rounds << "ns\n";
 }
 
 int main(int argc, char **argv) {
   std::vector<std::string> vargv_(argv + 1, argv + argc);
   Arg arg = parse_argv(vargv_);
   if (arg.help || argc == 1) {
-    print_help(argv[0]);
+    print_help();
     return 0;
   }
 
