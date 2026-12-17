@@ -1,0 +1,6 @@
+# started on Thu Dec 17 19:05:08 2026
+
+3360702169,,cycles:u,2609861987,100.00,,
+9058562468,,instructions:u,2609861987,100.00,,
+416772083,,L1-dcache-load-misses:u,2609861987,100.00,,
+<not supported>,,LLC-load-misses:u,0,100.00,,

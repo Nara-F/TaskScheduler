@@ -1,5 +1,9 @@
 # TaskScheduler DAG 依赖调度性能实验
 
+[五项实验报告](results/report.md) · [复现与校验](reproduce.md) · [一键脚本](tool/suite.sh)
+
+在仓库根目录运行 `bash lab/tool/suite.sh check` 可从已提交数据重建汇总并检查覆盖范围。
+
 ## 核心问题
 
 在异步 DAG 任务调度器中，当批次 ID 已经连续递增、可以直接用数组下标索引状态后，**后继依赖边还值得用分块位图（chunked bitmask）来存吗？**

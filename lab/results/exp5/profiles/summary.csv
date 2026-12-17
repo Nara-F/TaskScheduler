@@ -1,0 +1,2 @@
+name,samples,allocation_pct,sync_pct,memset_pct,complete_bits_pct,migrate_pct,callback_pct,ipc,L1_misses_per_kinst
+D_1024_k16_1us_w8,5015,2.81,39.98,0.72,7.6,0.0,24.35,,

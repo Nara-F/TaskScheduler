@@ -1,0 +1,6 @@
+# started on Thu Dec 17 19:04:52 2026
+
+7347563789,,cycles:u,2617586247,100.00,,
+38606998673,,instructions:u,2617586247,100.00,,
+844968749,,L1-dcache-load-misses:u,2617586247,100.00,,
+<not supported>,,LLC-load-misses:u,0,100.00,,
